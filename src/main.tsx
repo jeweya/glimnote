@@ -16,6 +16,7 @@ import './styles/tokens.css';
 import './styles/app.css';
 import './styles/extra.css';
 import './styles/home.css';
+import './styles/media.css';
 import './styles/card.css';
 import './styles/error.css';
 

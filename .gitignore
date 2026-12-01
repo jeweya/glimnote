@@ -36,6 +36,10 @@ ios/
 # 临时同步测试文件
 __sync_test.txt
 
+# OCR 语言模型（npm run prepare:ocr 下载，约 31MB）：打包时随安装包分发，不进仓库
+resources/tessdata/*.traineddata
+resources/tessdata/*.traineddata.gz
+
 # 编辑器 / 本地环境配置
 .vscode/
 .idea/

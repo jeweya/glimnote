@@ -505,6 +505,30 @@ export async function migrateLegacyNotebooks(): Promise<number> {
   let count = 0;
   for (const entry of list) {
     if (!entry.legacy || entry.deletedAt) continue;
+    // 另一台设备可能已经把这本笔记本升级成 ID 目录并同步过来了（映射表同名、
+    // 但物理目录是 nb-xxxx）。这时本机的旧目录再升级就会变成第二个 ID 目录，
+    // 所以改成把旧目录里的文件并进既有 ID 目录，旧记录留墓碑即可。
+    const display = displayPathOf(entry, entries!);
+    const target = liveEntries(entries!).find(
+      (e) => e.id !== entry.id && !e.legacy && displayPathOf(e, entries!) === display,
+    );
+    if (target) {
+      const oldRel = physicalPathOf(entry, entries!);
+      const targetRel = physicalPathOf(target, entries!);
+      if (oldRel !== targetRel) {
+        await relocateDir(oldRel, targetRel);
+        // 没搬干净就保留旧记录，下次刷新再试，宁可重复也不能丢文件
+        if (await exists(`${NOTES}/${oldRel}`)) continue;
+      }
+      // 旧记录改用目标记录的目录段：它的子笔记本计算物理路径时会跟着落到 ID 目录里，
+      // 不会再去旧名字目录下新建一个空目录。
+      entry.seg = target.seg;
+      entry.deletedAt = nowIso();
+      entry.updatedAt = nowIso();
+      await saveNotebookMap();
+      count += 1;
+      continue;
+    }
     await promoteEntry(entry);
     entry.updatedAt = nowIso();
     // 每升级一个就落盘：中途退出时磁盘和映射表不会错位

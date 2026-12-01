@@ -583,6 +583,20 @@ html[data-window='card'] ::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
+/* 循环欠账：浮窗里紧跟日期，提示这条背后还压着几次没做的循环 */
+.card-missed {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
 /* 没设过日期 / 时间：虚线占位，鼠标移到这一行才明显 */
 .card-date-chip.empty,
 .card-time-chip:not(.set) {
@@ -1100,6 +1114,9 @@ html.card-dragging * {
 .td-time-hint {
   font-size: var(--fs-xs);
   color: var(--text-3);
+}
+.td-time-hint.warn {
+  color: var(--warning);
 }
 
 /* ---------- 到点提醒 ---------- */

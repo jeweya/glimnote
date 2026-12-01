@@ -88,6 +88,10 @@ contextBridge.exposeInMainWorld('glimnote', {
   webhookSend: (req) => invoke('webhook:send', req),
   // 节假日表同样走主进程（GitCode raw 不带 CORS 头）
   holidayFetch: (url) => invoke('holiday:fetch', url),
+  // 图片文字识别：tesseract 在主进程里跑，渲染层只发请求、收进度
+  ocrImage: (payload) => invoke('ocr:recognize', payload),
+  ocrInfo: () => invoke('ocr:info'),
+  onOcrProgress: (cb) => on('ocr:progress', cb),
   getPrefs: () => invoke('app:get-prefs'),
   // MCP（WorkBuddy 等 AI 客户端）脚本位置与仓库根目录，供设置 → 集成展示
   mcpInfo: () => invoke('app:mcp-info'),

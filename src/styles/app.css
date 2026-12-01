@@ -477,7 +477,8 @@ input:focus-visible,
 }
 
 .side-section {
-  margin-bottom: var(--sp-5);
+  /* 分组之间收紧到 12px，避免「快捷访问」和「笔记本」之间空出将近一整行 */
+  margin-bottom: var(--sp-3);
 }
 .side-title {
   display: flex;
@@ -699,7 +700,7 @@ input:focus-visible,
   background: var(--surface);
 }
 
-/* 「全部笔记」里的时间筛选：四个小胶囊，和搜索框叠用 */
+/* 「全部笔记」里的时间 / 置顶筛选：一排小胶囊，和搜索框叠用 */
 .list-filter-row {
   display: flex;
   flex-wrap: wrap;

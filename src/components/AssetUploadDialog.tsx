@@ -15,6 +15,7 @@ import {
   replaceAssetReferences,
   uploadLocalAsset,
 } from '../lib/assetLibrary';
+import { archiveOriginalToCache } from '../lib/mediaLibrary';
 
 export interface AssetTarget {
   abs: string;
@@ -33,9 +34,9 @@ interface Props {
 /**
  * 「上传到七牛云」的确认弹窗。
  *
- * 上传的目的是让仓库变轻，所以成功后会自动删除本地文件：
- * 先把全仓库里的引用换成云端链接，确认没有残留引用才删除；
- * 万一还有引用没替换成功，就保留本地文件，避免笔记里的图片变成裂图。
+ * 上传的目的是让 Git 仓库变轻：先把全仓库里的引用换成云端链接，确认没有
+ * 残留引用后，把原图复制到本机缓存（.glimnote/local，不进 Git）再移出仓库。
+ * 万一还有引用没替换成功或缓存写不进去，就保留本地文件，避免笔记裂图。
  */
 export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
   const t = useT();
@@ -84,30 +85,35 @@ export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
       const { url } = await uploadLocalAsset(target.abs);
       await markAssetUploaded(rel, url, size);
       const result = await replaceAssetReferences(target.abs, url);
-      let deleted = false;
+      let moved = false;
       let deleteError = '';
-      // 上传的意义就是给仓库减重：引用全部换成云端地址后删掉本机副本
+      // 引用全部换成云端地址后，原图留一份本机缓存，再从 Git 仓库移走
       if (result.remaining === 0) {
-        try {
-          await deleteLocalAsset(target.abs);
-          deleted = true;
-        } catch (err) {
-          // 上传已经成功，删除失败只是少省一点空间，不能报成「上传失败」
-          deleteError = err instanceof Error ? err.message : String(err);
+        const cached = await archiveOriginalToCache({ abs: target.abs, rel });
+        if (cached) {
+          try {
+            await deleteLocalAsset(target.abs);
+            moved = true;
+          } catch (err) {
+            // 上传已经成功，仓库文件没删掉只是 Git 里多占一点空间，不能报成「上传失败」
+            deleteError = err instanceof Error ? err.message : String(err);
+            window.dispatchEvent(new Event(ASSETS_CHANGED_EVENT));
+          }
+        } else {
           window.dispatchEvent(new Event(ASSETS_CHANGED_EVENT));
         }
       } else {
         window.dispatchEvent(new Event(ASSETS_CHANGED_EVENT));
       }
-      onUploaded?.({ url, deleted, remaining: result.remaining });
+      onUploaded?.({ url, deleted: moved, remaining: result.remaining });
       if (deleteError) {
-        toast(t('已上传到七牛云，但删除本地文件失败：{msg}', { msg: deleteError }), 'warn');
+        toast(t('已上传到七牛云，但仓库里的文件没删掉：{msg}', { msg: deleteError }), 'warn');
       } else if (result.remaining > 0) {
         toast(t('已上传到七牛云，但还有 {n} 处引用没能替换，本地文件已保留', { n: result.remaining }), 'warn');
-      } else if (deleted) {
-        toast(t('已上传到七牛云，本地文件已删除'), 'success');
+      } else if (moved) {
+        toast(t('已上传到七牛云，原图已移出 Git（本机缓存保留）'), 'success');
       } else {
-        toast(t('已上传到七牛云'), 'success');
+        toast(t('已上传到七牛云，但缓存没写成，文件先留在仓库里'), 'warn');
       }
       onClose();
     } catch (err) {
@@ -130,7 +136,7 @@ export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
               {t('上传到七牛云')}
             </div>
             <div className="modal-desc">
-              {t('上传后，笔记里的引用会自动换成云端链接，随后删除本机文件，仓库里只保留链接。')}
+              {t('上传后，笔记里的引用会自动换成云端链接，原图移出 Git、留一份本机缓存。')}
             </div>
           </div>
         </div>
@@ -163,8 +169,8 @@ export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
 
           <div className="asset-upload-note">
             <span>
-              <strong>{t('上传成功后会删除本机文件，减少仓库体积')}</strong>
-              <em>{t('笔记里的链接会自动换成云端地址；如果还有引用没替换成功，会保留本机文件。')}</em>
+              <strong>{t('上传成功后会把原图移出 Git，让仓库变轻')}</strong>
+              <em>{t('电脑上会留一份本机缓存，离线也能看；如果还有引用没换干净或缓存写不进去，会保留仓库里的原文件。')}</em>
             </span>
           </div>
 

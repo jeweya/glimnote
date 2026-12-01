@@ -77,6 +77,10 @@ export function TaskReminders() {
     if (!ready || !loaded) return;
 
     const run = () => {
+      const at = new Date();
+      // 上一次没点完成的循环任务先排到下一次：日期换了，这一轮才会按新日期重新提醒。
+      // 即使关掉了到点提醒也照样推进，任务列表本身要保持和循环规则一致。
+      void useApp.getState().advanceOverdueRepeats(at);
       const state = useApp.getState();
       if (!remindersEnabled()) {
         setItems((prev) => (prev.length ? [] : prev));
@@ -84,7 +88,6 @@ export function TaskReminders() {
         return;
       }
       pruneReminderState(state.tasks);
-      const at = new Date();
       const due = dueReminders(state.tasks, at);
       if (!due.length) return;
       // 先记账再提醒：同一时刻多个 effect / 重渲染都不会重复响。

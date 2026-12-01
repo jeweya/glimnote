@@ -11,7 +11,7 @@ const SYNC_LABELS: Record<SyncState, string> = {
   pending: '已保存',
   syncing: '同步中',
   synced: '已同步',
-  offline: '离线',
+  offline: '网络不通',
   error: '同步失败',
   conflict: '需要处理',
 };
@@ -49,11 +49,18 @@ export function SyncPill() {
    * 必须重新做成「继续同步 →」的入口，而不是一个不会动的灰点。
    */
   const connected = Boolean(cfg && token);
-  const label = !connected ? t('仅本地') : effective === 'pending' ? t('已保存') : t(SYNC_LABELS[effective]);
+  /**
+   * 已连接时把 idle 的 'local' 归一成「已同步」。
+   * 'local' 原本是「还没连上云端」的意思，但启动时如果这轮没有待上传的改动，
+   * store 也会先落在 'local'；直接显示「仅本地」会让人以为仓库没连上，
+   * 点一下同步又变成「已同步」，前后不一致。
+   */
+  const shown: SyncState = connected && effective === 'local' ? 'synced' : effective;
+  const label = !connected ? t('仅本地') : shown === 'pending' ? t('已保存') : t(SYNC_LABELS[shown]);
   /** 还没真正连上时，把这条状态做成明确的入口 */
   const setup = ready && !connected;
   const needToken = Boolean(cfg) && !token;
-  const canExplain = effective === 'pending';
+  const canExplain = shown === 'pending';
 
   /**
    * 「已保存」状态下显示距离下一次自动上传还有多久。
@@ -62,11 +69,11 @@ export function SyncPill() {
    */
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (effective !== 'pending') return;
+    if (shown !== 'pending') return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
-  }, [effective]);
+  }, [shown]);
 
   const dueAt = commitDueAt();
   const remainMin = dueAt ? Math.max(0, Math.ceil((dueAt - now) / 60000)) : 0;
@@ -106,13 +113,13 @@ export function SyncPill() {
   return (
     <div className="sync-wrap" ref={wrapRef}>
       <button
-        className={cn('sync-pill no-drag', setup && 'setup', effective === 'pending' && 'pending')}
+        className={cn('sync-pill no-drag', setup && 'setup', shown === 'pending' && 'pending')}
         aria-label={
           setup
             ? needToken
               ? t('重新连接云端同步')
               : t('笔记仅保存在本地，点击设置同步')
-            : effective === 'pending'
+            : shown === 'pending'
               ? t('已保存到本机，{eta}，点击立即上传', { eta: etaText })
               : label
         }
@@ -121,25 +128,25 @@ export function SyncPill() {
             ? needToken
               ? t('这个设备还没有可用的授权令牌（重启应用或换浏览器后需要重新粘贴一次）。点这里重新连接，笔记和仓库设置都还在')
               : t('笔记只存在这台电脑。点这里连接 GitCode、Gitee 或 GitHub 的私有仓库，免费、自动同步')
-            : effective === 'pending'
+            : shown === 'pending'
               ? t('已保存到本机，{eta}。不用手动点；想马上上传可点这里或按 Ctrl+Shift+S', { eta: etaText })
               : syncMessage || t('点击立即同步（Ctrl+Shift+S）')
         }
         onClick={() => {
           if (setup) setSettings(true, 'sync');
-          else if (effective === 'conflict' || effective === 'error') setSettings(true, 'sync');
+          else if (shown === 'conflict' || shown === 'error') setSettings(true, 'sync');
           else void syncNow(true);
         }}
       >
-        {effective === 'syncing' ? (
+        {shown === 'syncing' ? (
           <RefreshCw size={14} className="spin" />
-        ) : effective === 'pending' ? (
+        ) : shown === 'pending' ? (
           <Clock size={12} strokeWidth={1.9} className="sync-clock" />
         ) : (
-          <span className={cn('sync-dot', setup ? 'setup' : effective)} />
+          <span className={cn('sync-dot', setup ? 'setup' : shown)} />
         )}
         <span>{label}</span>
-        {effective === 'pending' && <span className="sync-eta">· {etaShort}</span>}
+        {shown === 'pending' && <span className="sync-eta">· {etaShort}</span>}
         {setup && (
           <span className="sync-pill-cta">
             {needToken ? t('继续同步') : t('开启同步')}

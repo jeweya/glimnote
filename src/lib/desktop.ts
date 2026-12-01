@@ -66,6 +66,28 @@ export interface AppDockItem {
   id: string;
 }
 
+/** 主进程 OCR 进度：status 直接来自 tesseract（loading language / recognizing text 等） */
+export interface OcrProgress {
+  id: string;
+  status: string;
+  progress: number;
+}
+
+export interface OcrResult {
+  ok: boolean;
+  text: string;
+  lang?: string;
+  error?: string;
+}
+
+export interface OcrInfo {
+  desktop: boolean;
+  ready: boolean;
+  models: boolean;
+  runtime: boolean;
+  message?: string;
+}
+
 export interface McpInfo {
   /** MCP 脚本所在目录 */
   dir: string;
@@ -249,6 +271,16 @@ export interface DesktopBridge {
   }) => Promise<AiHttpResponse>;
   /** 节假日表：GitCode raw 不带 CORS 头，桌面端由主进程代发 GET，返回状态码与正文 */
   holidayFetch?: (url: string) => Promise<{ status: number; text: string }>;
+  /** 图片文字识别：本地 tesseract 在主进程里跑，按 id 推送进度 */
+  ocrImage?: (payload: {
+    id: string;
+    rel: string;
+    abs?: string;
+    url?: string;
+    lang?: string;
+  }) => Promise<OcrResult>;
+  ocrInfo?: () => Promise<OcrInfo>;
+  onOcrProgress?: (cb: (progress: OcrProgress) => void) => () => void;
   getPrefs: () => Promise<{ closeToTray?: boolean }>;
   /** 是否随系统登录自动启动；安装版才有意义 */
   getLoginItem?: () => Promise<LoginItemState>;

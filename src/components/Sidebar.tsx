@@ -10,11 +10,11 @@ import {
   Pencil,
   Plus,
   House,
+  Images,
   LibraryBig,
   Lightbulb,
   Lock,
   LockOpen,
-  Pin,
   Settings2,
   Tag,
   Trash2,
@@ -326,7 +326,6 @@ export function Sidebar() {
   const counts = useMemo(
     () => ({
       all: notes.length,
-      pinned: notes.filter((n) => n.pinned).length,
       // 任务库 / 灵感库加载完成前显示「–」，0 是一个错误的断言
       todo: tasksLoaded ? tasks.filter((t) => t.status !== 'done' && !t.deletedAt).length : '–',
       ideas: ideasLoaded ? ideas.filter((i) => !i.convertedType).length : '–',
@@ -358,11 +357,11 @@ export function Sidebar() {
   const monthLabel = lang === 'en' ? today.toLocaleString('en-US', { month: 'short' }) : `${today.getMonth() + 1}月`;
   const smartItems = [
     { key: 'home', label: '首页', icon: House, count: undefined },
-    { key: 'pinned', label: '置顶', icon: Pin, count: counts.pinned as number | undefined },
+    { key: 'library', label: '素材库', icon: Images, count: undefined },
     { key: 'ideas', label: '灵感', icon: Lightbulb, count: counts.ideas as number | string | undefined },
     { key: 'todo', label: '待办', icon: CircleCheck, count: counts.todo as number | string | undefined },
     { key: 'calendar', label: '日历', icon: CalendarDays, count: undefined },
-    // 「全部笔记」放在视图区最后，今日 / 近 7 天 / 近 1 月改成列表内的筛选
+    // 「全部笔记」放在视图区最后，今日 / 近 7 天 / 近 1 月 / 置顶改成列表内的筛选
     { key: 'all', label: '全部笔记', icon: LibraryBig, count: counts.all as number | undefined },
   ];
 

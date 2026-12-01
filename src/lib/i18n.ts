@@ -498,6 +498,11 @@ const EN: Record<string, string> = {
   '已筛选 · {a} → {b} 条': 'Filtered · {a} → {b}',
   按截止日期分组: 'Grouped by due date',
   '已过期 {n} 天': '{n} days overdue',
+  '错过 {n} 次': 'Missed {n} times',
+  '这是循环任务欠账，含之前错过的 {n} 次；完成后只销这一次欠账':
+    'Overdue repeat: {n} missed occurrences in total; completing clears this backlog',
+  '循环欠账：含之前错过的 {n} 次，完成后只销这一次欠账':
+    'Repeat backlog: includes {n} missed occurrences; completing clears this backlog',
   明天: 'Tomorrow',
   未命名待办: 'Untitled task',
   已过期: 'Overdue',
@@ -515,6 +520,7 @@ const EN: Record<string, string> = {
   同步中: 'Syncing',
   已同步: 'Synced',
   离线: 'Offline',
+  网络不通: 'No network connection',
   同步失败: 'Sync failed',
   需要处理: 'Needs attention',
   笔记已不存在: 'Note no longer exists',

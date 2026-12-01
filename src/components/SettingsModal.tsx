@@ -11,6 +11,7 @@ import {
   FolderOpen,
   HardDrive,
   HelpCircle,
+  Images,
   Info,
   KeyRound,
   Loader2,
@@ -128,7 +129,6 @@ import { WorkspaceDialog } from './WorkspaceDialog';
 import { ConfirmDialog } from './Confirm';
 import { CreateRepoPrompt } from './CreateRepoPrompt';
 import { StatsPanel } from './StatsPanel';
-import { LocalStoragePanel } from './LocalStoragePanel';
 import { QiniuHelpDialog } from './QiniuHelpDialog';
 import {
   KEY_SYNC_EVENT,
@@ -148,7 +148,7 @@ const SYNC_LABEL: Record<string, string> = {
   syncing: '正在同步',
   synced: '已是最新',
   error: '上次同步失败',
-  offline: '当前离线',
+  offline: '网络不通',
   conflict: '有一处改动需要确认',
 };
 
@@ -313,8 +313,6 @@ export function SettingsModal() {
   const [qiniuMsg, setQiniuMsg] = useState<{ text: string; ok: boolean } | null>(null);
   // 「太复杂不会配置？」的兜底弹窗：用本地存储，或让 AI 带着配
   const [qiniuHelpOpen, setQiniuHelpOpen] = useState(false);
-  // 「存储」页里的两个子页签：云存储设置 / 存储管理
-  const [storageTab, setStorageTab] = useState<'cloud' | 'local'>('cloud');
   // 预设档位和 loadSyncInterval 的默认值保持一致：5 / 15 / 60 分钟
   const syncPresets = [5, 15, 60];
   const [customInterval, setCustomInterval] = useState(() => !syncPresets.includes(syncInterval));
@@ -975,19 +973,47 @@ export function SettingsModal() {
     }
   };
 
-  /** 把旧的可读目录名升级成 nb-xxxxxxxx：只搬一次目录，以后改名只改映射表 */
+  /**
+   * 把旧的可读目录名升级成 nb-xxxxxxxx：只搬一次目录，以后改名只改映射表。
+   * 已连接云端时先拉一次最新（别的设备可能已经升级过，本地跟上就不会重复建目录），
+   * 刷新完再把结果推上去；网络不通时只做本地刷新，不挡用户。
+   */
   const doMigrateNotebooks = async () => {
     setRepoBusy('notebooks');
+    const connected = Boolean(cfg && token);
+    let reachable = true;
     try {
       await flushPendingWrites();
+      if (connected) {
+        if (useApp.getState().syncState === 'syncing') {
+          toast(t('正在同步，请等同步结束后再刷新笔记本索引'), 'warn');
+          return;
+        }
+        await syncNow(true);
+        // 拉取失败（断网 / 冲突 / 认证问题）就只做本地刷新，别紧接着再撞一次
+        const afterPull = useApp.getState().syncState;
+        reachable = !['offline', 'conflict', 'error'].includes(afterPull);
+      }
       const count = await migrateNotebooks();
       await refresh();
-      toast(
-        count
-          ? t('已把 {n} 个旧笔记本升级为唯一目录 ID', { n: count })
-          : t('所有笔记本都已使用唯一目录 ID'),
-        'success',
-      );
+      if (connected && reachable) await syncNow(true);
+      const done = count
+        ? t('已把 {n} 个旧笔记本升级为唯一目录 ID', { n: count })
+        : t('所有笔记本都已使用唯一目录 ID');
+      const state = useApp.getState().syncState;
+      if (connected && state === 'offline') {
+        toast(t('{msg}，但网络不通，结果还没上传，联网后会自动重试', { msg: done }), 'warn');
+      } else if (connected && state === 'conflict') {
+        toast(t('{msg}，但同步出现冲突，请处理冲突后再同步', { msg: done }), 'warn');
+      } else if (connected && state === 'error') {
+        toast(t('{msg}，但上传失败，请到同步设置手动重试', { msg: done }), 'warn');
+      } else if (connected && state === 'syncing') {
+        toast(t('{msg}，正在后台上传刷新结果', { msg: done }), 'info');
+      } else if (!connected) {
+        toast(t('{msg}（未连接云端，只在本机刷新）', { msg: done }), 'success');
+      } else {
+        toast(done, 'success');
+      }
     } catch (e) {
       toast(t('刷新笔记本索引失败：{err}', { err: errorText(e) }), 'error');
     } finally {
@@ -2352,26 +2378,6 @@ export function SettingsModal() {
 
           {tab === 'storage' && (
             <div className="storage-page">
-              <div className="settings-subtabs" role="tablist">
-                <button
-                  role="tab"
-                  aria-selected={storageTab === 'cloud'}
-                  className={cn('settings-subtab', storageTab === 'cloud' && 'on')}
-                  onClick={() => setStorageTab('cloud')}
-                >
-                  <Cloud size={14} strokeWidth={1.8} /> {t('云存储设置')}
-                </button>
-                <button
-                  role="tab"
-                  aria-selected={storageTab === 'local'}
-                  className={cn('settings-subtab', storageTab === 'local' && 'on')}
-                  onClick={() => setStorageTab('local')}
-                >
-                  <HardDrive size={14} strokeWidth={1.8} /> {t('存储管理')}
-                </button>
-              </div>
-
-              {storageTab === 'cloud' && (
               <div className="qiniu-section" id="set-qiniu">
                 <div className="qiniu-head">
                   <div>
@@ -2610,13 +2616,30 @@ export function SettingsModal() {
                 {qiniuMsg && <div className={cn('qiniu-msg', qiniuMsg.ok ? 'ok' : 'bad')}>{qiniuMsg.text}</div>}
                 <div className="hint">
                   {t(
-                    '点「保存并测试」会上传一个测试小文件，验证密钥、空间和域名是否都填对了。配置好后，可以在「存储管理」里补传已有资源，或右键正文里的本地图片单独上传。',
+                    '点「保存并测试」会上传一个测试小文件，验证密钥、空间和域名是否都填对了。图片与附件的清理、补传、备注和识别，统一在「素材库」里完成。',
                   )}
                 </div>
               </div>
-              )}
 
-              {storageTab === 'local' && <LocalStoragePanel onConfigureCloud={() => setStorageTab('cloud')} />}
+              <div className="set-row" style={{ marginTop: 18 }}>
+                <div>
+                  <div className="set-label">{t('图片与附件管理')}</div>
+                  <div className="set-desc">
+                    {t('素材库统一管理正文里用到的图片和附件：搜索、OCR、分类、标签、补传云端与清理本机文件。')}
+                  </div>
+                </div>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    close();
+                    const state = useApp.getState();
+                    state.setQuery('');
+                    state.setView({ type: 'smart', value: 'library' });
+                  }}
+                >
+                  <Images size={14} /> {t('打开素材库')}
+                </button>
+              </div>
             </div>
           )}
 
@@ -3216,7 +3239,7 @@ export function SettingsModal() {
                     <div>
                       <div className="set-label">{t('刷新笔记本索引')}</div>
                       <div className="set-desc">
-                        {t('新笔记本已经使用唯一目录 ID；这里把旧笔记本的可读目录名也升级成 ID。升级后改名只改映射表，不再搬动文件。笔记内容不受影响。')}
+                        {t('新笔记本已经使用唯一目录 ID；这里把旧笔记本的可读目录名也升级成 ID。升级后改名只改映射表，不再搬动文件。笔记内容不受影响。已连接云端时会先拉取最新、刷新后再自动上传；网络不通时只在本机完成刷新，联网后自动重试。')}
                       </div>
                     </div>
                     <button

@@ -34,10 +34,18 @@ import {
   parseNote,
   parseTask,
   PRIORITIES,
+  normalizeNotifyChannels,
+  normalizeRemindBefore,
+  normalizeRepeatDay,
+  normalizeRepeatDays,
+  normalizeRepeatEvery,
+  normalizeRepeatMonth,
   safeFileName,
+  TASK_REPEATS,
   TASK_STATUSES,
   taskPathOf,
 } from './md.mjs';
+import { buildNextRepeatTask, nextRepeatDate } from './repeat.mjs';
 
 export { StoreError } from './errors.mjs';
 
@@ -619,6 +627,89 @@ export function createStore(rootInput) {
     return hit;
   }
 
+  /**
+   * 把循环参数落到任务上。规则与桌面端 patchTask 一致：
+   * 开启循环时没有日期 / 提醒时间就补今天 / 09:00，避免规则悬空；
+   * 关闭循环时所有规则字段一起清掉，不留半套规则。
+   */
+  function applyRepeatFields(task, input) {
+    if (input.repeat === null || input.repeat === '') {
+      delete task.repeat;
+      delete task.repeatEvery;
+      delete task.repeatDays;
+      delete task.repeatDay;
+      delete task.repeatMonth;
+      delete task.repeatUntil;
+      delete task.seriesId;
+      task.skippedAt = undefined;
+      return;
+    }
+    if (input.repeat !== undefined) {
+      if (!TASK_REPEATS.includes(input.repeat)) {
+        throw new StoreError('repeat 只能是 daily / weekly / monthly / yearly / workday', 'BAD_REPEAT');
+      }
+      if (!task.due) {
+        task.due = dateKey();
+        if (task.status === 'inbox') task.status = 'todo';
+      }
+      if (!task.dueTime) task.dueTime = '09:00';
+      task.repeat = input.repeat;
+    }
+    if (!task.repeat) {
+      const extra = ['repeatEvery', 'repeatDays', 'repeatDay', 'repeatMonth', 'repeatUntil', 'seriesId'];
+      if (extra.some((key) => input[key] !== undefined)) {
+        throw new StoreError('设置循环细节前请先指定 repeat', 'BAD_REPEAT');
+      }
+      return;
+    }
+    if (input.repeatEvery !== undefined) task.repeatEvery = normalizeRepeatEvery(input.repeatEvery);
+    if (input.repeatDays !== undefined) {
+      const days = normalizeRepeatDays(input.repeatDays);
+      task.repeatDays = task.repeat === 'weekly' && days.length ? days : undefined;
+    } else if (task.repeat !== 'weekly') {
+      task.repeatDays = undefined;
+    }
+    if (input.repeatDay !== undefined) {
+      const day = normalizeRepeatDay(input.repeatDay);
+      task.repeatDay = task.repeat === 'monthly' || task.repeat === 'yearly' ? day : undefined;
+    } else if (task.repeat !== 'monthly' && task.repeat !== 'yearly') {
+      task.repeatDay = undefined;
+    }
+    if (input.repeatMonth !== undefined) {
+      task.repeatMonth = task.repeat === 'yearly' ? normalizeRepeatMonth(input.repeatMonth) : undefined;
+    } else if (task.repeat !== 'yearly') {
+      task.repeatMonth = undefined;
+    }
+    if (input.repeatUntil !== undefined) task.repeatUntil = cleanDue(input.repeatUntil);
+    if (input.seriesId !== undefined) {
+      const sid = String(input.seriesId || '').trim().slice(0, 32);
+      task.seriesId = sid || task.seriesId;
+    }
+    if (!task.seriesId) task.seriesId = task.id;
+  }
+
+  /**
+   * 循环任务完成时生成下一次：id 由 seriesId + 下一次日期确定性推导，
+   * 多端重复完成也只会落到同一个文件；目标文件已存在就不再写。
+   */
+  async function spawnNextRepeat(task) {
+    if (!task.repeat || !task.due) return null;
+    // 系列里已经有更晚的未完成任务（例如桌面端生成好的「下一次」）时不再重复开：
+    // 这时完成的是「欠账」，只销账，下一次提醒继续由那条任务负责。
+    const seriesId = task.seriesId || task.id;
+    const siblings = (await scanTasks()).filter(
+      (t) => t.id !== task.id && !t.conflict && (t.seriesId || t.id) === seriesId,
+    );
+    if (siblings.some((t) => OPEN_STATUSES.includes(t.status) && t.due && t.due > task.due)) return null;
+    const nextDue = nextRepeatDate(task, task.due, new Date());
+    if (!nextDue) return null;
+    const next = buildNextRepeatTask(task, nextDue);
+    const { full } = assertRel(next.path, 'task');
+    if (await exists(full)) return null;
+    await writeTask(next);
+    return next;
+  }
+
   async function createTask(input = {}) {
     const title = cleanTitle(input.title).slice(0, 200);
     if (!title) throw new StoreError('待办标题不能为空', 'BAD_TITLE');
@@ -637,7 +728,17 @@ export function createStore(rootInput) {
     task.notes = cleanContent(input.notes);
     if (input.noteId) task.noteId = String(input.noteId).trim();
     if (input.noteTitle) task.noteTitle = cleanTitle(input.noteTitle);
-    if (status === 'done') {
+    if (input.notify !== undefined) {
+      const channels = normalizeNotifyChannels(input.notify);
+      task.notify = channels.length ? channels : undefined;
+    }
+    if (input.cloudPush !== undefined) task.cloudPush = Boolean(input.cloudPush) || undefined;
+    if (input.remindBefore !== undefined) {
+      const list = normalizeRemindBefore(input.remindBefore);
+      task.remindBefore = list.length ? list : undefined;
+    }
+    applyRepeatFields(task, input);
+    if (task.status === 'done') {
       task.doneAt = new Date().toISOString();
       task.prevStatus = 'todo';
     }
@@ -661,6 +762,16 @@ export function createStore(rootInput) {
     if (patch.notes !== undefined) task.notes = cleanContent(patch.notes);
     if (patch.noteId !== undefined) task.noteId = patch.noteId ? String(patch.noteId).trim() : undefined;
     if (patch.noteTitle !== undefined) task.noteTitle = patch.noteTitle ? cleanTitle(patch.noteTitle) : undefined;
+    if (patch.notify !== undefined) {
+      const channels = normalizeNotifyChannels(patch.notify);
+      task.notify = channels.length ? channels : undefined;
+    }
+    if (patch.cloudPush !== undefined) task.cloudPush = Boolean(patch.cloudPush) || undefined;
+    if (patch.remindBefore !== undefined) {
+      const list = normalizeRemindBefore(patch.remindBefore);
+      task.remindBefore = list.length ? list : undefined;
+    }
+    applyRepeatFields(task, patch);
 
     if (patch.status !== undefined) {
       const next = cleanStatus(patch.status);
@@ -687,7 +798,9 @@ export function createStore(rootInput) {
     if (!task.due) task.dueTime = undefined;
     task.updated = new Date().toISOString();
     await writeTask(task);
-    return task;
+    // 这一次完成之后才生成下一次；本来就是已完成的任务再改别的字段不重复生成
+    const nextTask = task.status === 'done' && prevStatus !== 'done' ? await spawnNextRepeat(task) : null;
+    return { task, nextTask };
   }
 
   async function completeTask(locator) {

@@ -1,5 +1,5 @@
 appId: com.glimnote.app
-productName: Glimnote
+productName: 萤光笔记
 copyright: Copyright © 2026 萤光笔记 Glimnote
 
 directories:
@@ -14,10 +14,21 @@ files:
 asar: true
 compression: normal
 
+# tesseract.js 会按路径启动 worker 脚本、加载 wasm，打包进 asar 后找不到真实文件，
+# 必须解包到 app.asar.unpacked 下
+asarUnpack:
+  - node_modules/tesseract.js/**
+  - node_modules/tesseract.js-core/**
+
 # MCP 服务随桌面端分发：安装后在 resources/mcp，用 .cmd 交给 Glimnote.exe（ELECTRON_RUN_AS_NODE）运行
+# tessdata 是可选的本地 OCR 语言模型（npm run prepare:ocr 生成），有就一起分发
 extraResources:
   - from: mcp
     to: mcp
+    filter:
+      - '**/*'
+  - from: resources/tessdata
+    to: tessdata
     filter:
       - '**/*'
 

@@ -320,6 +320,113 @@ export function normalizeStatus(status, due) {
   return status;
 }
 
+export const TASK_REPEATS = ['daily', 'weekly', 'monthly', 'yearly', 'workday'];
+export const TASK_NOTIFY_CHANNELS = ['wecom', 'feishu', 'dingtalk'];
+
+function normalizeRepeat(value) {
+  return TASK_REPEATS.includes(value) ? value : undefined;
+}
+
+/** 间隔限制在 1–99，手改出 0 或负数时按 1 处理 */
+export function normalizeRepeatEvery(value) {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? Math.min(99, Math.max(1, Math.round(n))) : 1;
+}
+
+export function normalizeRepeatDays(value) {
+  const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[,，\s]+/) : [];
+  const out = [];
+  for (const item of list) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 1 && n <= 7 && !out.includes(n)) out.push(n);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+export function normalizeRepeatDay(value) {
+  if (typeof value === 'string' && value.trim().toLowerCase() === 'last') return 'last';
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 31 ? n : undefined;
+}
+
+export function normalizeRepeatMonth(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 12 ? n : undefined;
+}
+
+/** 提前提醒分钟数：去重、升序，最多 30 天 */
+export function normalizeRemindBefore(value) {
+  const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[,，\s]+/) : [];
+  const out = [];
+  for (const item of list) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 1 && n <= 30 * 24 * 60 && !out.includes(n)) out.push(n);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+/** 群机器人渠道：手改 frontmatter 可能写成字符串，统一收成去重的合法列表 */
+export function normalizeNotifyChannels(value) {
+  const list = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.replace(/^\[|\]$/g, '').split(/[,，\s]+/)
+      : [];
+  const out = [];
+  for (const item of list) {
+    const id = String(item).trim().toLowerCase();
+    if (TASK_NOTIFY_CHANNELS.includes(id) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+const KNOWN_TASK_KEYS = new Set([
+  'id',
+  'title',
+  'status',
+  'due',
+  'dueTime',
+  'priority',
+  'category',
+  'notify',
+  'cloudPush',
+  'tags',
+  'noteId',
+  'noteTitle',
+  'created',
+  'updated',
+  'doneAt',
+  'prevStatus',
+  'deletedAt',
+  'deletedFrom',
+  'repeat',
+  'repeatEvery',
+  'repeatDays',
+  'repeatDay',
+  'repeatMonth',
+  'repeatUntil',
+  'seriesId',
+  'remindBefore',
+  'skippedAt',
+  'missedCount',
+]);
+
+const TASK_FM_RE = /^﻿?---\r?\n([\s\S]*?)\r?\n---/;
+
+/** 收集本版本不认识的 frontmatter 行，避免别的版本或手工加的自定义字段被改写时丢掉 */
+function extraFrontmatterLines(raw) {
+  const m = raw.match(TASK_FM_RE);
+  if (!m) return undefined;
+  const out = [];
+  for (const line of m[1].split(/\r?\n/)) {
+    const idx = line.indexOf(':');
+    if (idx < 0) continue;
+    const key = line.slice(0, idx).trim();
+    if (key && !KNOWN_TASK_KEYS.has(key) && line.trim()) out.push(line.trimEnd());
+  }
+  return out.length ? out : undefined;
+}
+
 const ID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
 
 export function newTaskId() {
@@ -359,11 +466,20 @@ export function parseTask(relPath, raw, fallbackTime = new Date().toISOString())
   const updated = typeof fm.updated === 'string' && fm.updated ? fm.updated : created;
   const due = typeof fm.due === 'string' && parseDateKey(fm.due) ? fm.due.slice(0, 10) : undefined;
   const rawTime = typeof fm.dueTime === 'string' ? fm.dueTime.trim() : '';
-  const dueTime = due && /^([01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : undefined;
+  let dueTime = due && /^([01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : undefined;
   const priority = PRIORITIES.includes(fm.priority) ? fm.priority : 'normal';
   const category = cleanCategory(fm.category) || undefined;
   const rawStatus = TASK_STATUSES.includes(fm.status) ? fm.status : 'todo';
   const prevStatus = OPEN_STATUSES.includes(fm.prevStatus) ? fm.prevStatus : undefined;
+  const notify = normalizeNotifyChannels(fm.notify);
+  const cloudPush = fm.cloudPush === true || fm.cloudPush === 'true';
+  const repeat = normalizeRepeat(fm.repeat);
+  // 全天循环任务默认 09:00 提醒；手写的旧文件也按这个口径显示与调度
+  if (due && !dueTime && repeat) dueTime = '09:00';
+  const repeatDays = normalizeRepeatDays(fm.repeatDays);
+  const repeatDay = normalizeRepeatDay(fm.repeatDay);
+  const repeatMonth = normalizeRepeatMonth(fm.repeatMonth);
+  const remindBefore = normalizeRemindBefore(fm.remindBefore);
   return {
     id,
     title: rawTitle || titleFromBody(body),
@@ -372,6 +488,30 @@ export function parseTask(relPath, raw, fallbackTime = new Date().toISOString())
     dueTime,
     priority,
     category,
+    notify: notify.length ? notify : undefined,
+    cloudPush: cloudPush || undefined,
+    ...(repeat
+      ? {
+          repeat,
+          repeatEvery: normalizeRepeatEvery(fm.repeatEvery),
+          repeatDays: repeat === 'weekly' && repeatDays.length ? repeatDays : undefined,
+          repeatDay: repeat === 'monthly' || repeat === 'yearly' ? repeatDay : undefined,
+          repeatMonth: repeat === 'yearly' ? repeatMonth : undefined,
+          repeatUntil:
+            typeof fm.repeatUntil === 'string' && parseDateKey(fm.repeatUntil)
+              ? fm.repeatUntil.slice(0, 10)
+              : undefined,
+          // 手工写的循环文件可能没有 seriesId：用任务 id 兜底，保证多端推导一致
+          seriesId:
+            typeof fm.seriesId === 'string' && fm.seriesId.trim() ? fm.seriesId.trim().slice(0, 32) : id,
+        }
+      : {}),
+    remindBefore: remindBefore.length ? remindBefore : undefined,
+    skippedAt: typeof fm.skippedAt === 'string' && fm.skippedAt ? fm.skippedAt : undefined,
+    missedCount:
+      Number.isInteger(Number(fm.missedCount)) && Number(fm.missedCount) >= 1
+        ? Number(fm.missedCount)
+        : undefined,
     tags: Array.isArray(fm.tags) ? fm.tags.map((t) => String(t).trim()).filter(Boolean) : [],
     noteId: typeof fm.noteId === 'string' && fm.noteId ? fm.noteId : undefined,
     noteTitle: typeof fm.noteTitle === 'string' && fm.noteTitle ? fm.noteTitle : undefined,
@@ -384,6 +524,8 @@ export function parseTask(relPath, raw, fallbackTime = new Date().toISOString())
     notes: body.replace(/^\n+/, ''),
     path,
     size: raw.length,
+    conflict: /（冲突副本）|\(冲突副本/.test(fileName) || undefined,
+    extra: extraFrontmatterLines(raw),
   };
 }
 
@@ -399,6 +541,25 @@ export function buildTaskFile(task) {
   meta.push(`priority: ${task.priority}`);
   const category = cleanCategory(task.category);
   if (category) meta.push(`category: ${category}`);
+  if (task.notify && task.notify.length) meta.push(`notify: [${task.notify.join(', ')}]`);
+  if (task.cloudPush) meta.push('cloudPush: true');
+  if (task.repeat) {
+    meta.push(`repeat: ${task.repeat}`);
+    if ((task.repeatEvery ?? 1) > 1) meta.push(`repeatEvery: ${task.repeatEvery}`);
+    if (task.repeat === 'weekly' && task.repeatDays && task.repeatDays.length) {
+      meta.push(`repeatDays: ${task.repeatDays.join(',')}`);
+    }
+    if ((task.repeat === 'monthly' || task.repeat === 'yearly') && task.repeatDay !== undefined) {
+      meta.push(`repeatDay: ${task.repeatDay}`);
+    }
+    if (task.repeat === 'yearly' && task.repeatMonth) meta.push(`repeatMonth: ${task.repeatMonth}`);
+    if (task.repeatUntil) meta.push(`repeatUntil: ${task.repeatUntil}`);
+    if (task.seriesId) meta.push(`seriesId: ${task.seriesId}`);
+  }
+  if (task.remindBefore && task.remindBefore.length) meta.push(`remindBefore: ${task.remindBefore.join(',')}`);
+  if (task.skippedAt) meta.push(`skippedAt: ${task.skippedAt}`);
+  // 1 也要写：否则下次打开会把「下一次」漏掉的次数重复算进欠账
+  if (task.missedCount && task.missedCount >= 1) meta.push(`missedCount: ${task.missedCount}`);
   if (task.tags && task.tags.length)
     meta.push(`tags: [${task.tags.map((t) => String(t).replace(/[,\]]/g, ' ')).join(', ')}]`);
   if (task.noteId) meta.push(`noteId: ${task.noteId}`);
@@ -408,6 +569,11 @@ export function buildTaskFile(task) {
   if (task.status === 'done' && task.prevStatus) meta.push(`prevStatus: ${task.prevStatus}`);
   if (task.deletedAt) meta.push(`deletedAt: ${task.deletedAt}`);
   if (task.deletedFrom) meta.push(`deletedFrom: ${task.deletedFrom}`);
+  // 未知字段原样保留，避免别的版本或手工加的自定义字段被这次保存吃掉
+  for (const line of task.extra || []) {
+    const key = line.slice(0, line.indexOf(':')).trim();
+    if (key && !KNOWN_TASK_KEYS.has(key)) meta.push(line);
+  }
   meta.push('---', '');
   return `${meta.join('\n')}${String(task.notes || '').replace(/^\n+/, '')}`;
 }
@@ -423,6 +589,8 @@ export function newTask(title = '') {
     tags: [],
     created: now,
     updated: now,
+    
+
     notes: '',
     path: taskPathOf(now, id),
     size: 0,

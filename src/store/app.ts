@@ -7,9 +7,11 @@ import { dateKey } from '../lib/utils';
 import {
   applyTaskPatch,
   buildNextRepeatTask,
+  hasLaterOpenRepeat,
   newSeriesId,
   nextRepeatDate,
   normalizeStatus,
+  planRepeatRollover,
   shortDateWithWeekday,
   type OpenStatus,
   type Task,
@@ -177,6 +179,8 @@ interface AppState {
   patchTask: (id: string, patch: Partial<Task>, debounce?: boolean) => void;
   toggleTask: (id: string) => Promise<void>;
   skipTask: (id: string) => Promise<void>;
+  /** 漏掉没做的循环任务排到下一次；返回这次推进了几条 */
+  advanceOverdueRepeats: (now?: Date) => Promise<number>;
   endTaskRepeat: (id: string) => void;
   undoRepeatComplete: (taskId: string, nextId: string | null, skipped?: boolean) => Promise<void>;
   removeTask: (id: string) => Promise<void>;
@@ -273,6 +277,8 @@ interface AppState {
 
 const writeTimers = new Map<string, number>();
 const taskWriteTimers = new Map<string, number>();
+/** 循环任务推进可能被提醒轮询和加载同时触发，同一时间只跑一份 */
+let repeatRollRunning = false;
 /** 聚焦读盘的最小间隔，避免频繁切窗时反复扫描整个仓库 */
 let lastDiskRefresh = 0;
 const PENDING_KEY = 'glimnote.pending';
@@ -509,7 +515,8 @@ export const useApp = create<AppState>((set, get) => ({
     // 不再读 localStorage 里的旧名字，改名后残留的旧记录就不会再复活。
     const notebooks = await repo.loadNotebookDirs().catch(() => [] as string[]);
     localStorage.setItem('glimnote.notebooks', JSON.stringify(notebooks));
-    const pendingLocal = Boolean(get().cfg && get().token) && localStorage.getItem(PENDING_KEY) === '1';
+    const connectedNow = Boolean(get().cfg && get().token);
+    const pendingLocal = connectedNow && localStorage.getItem(PENDING_KEY) === '1';
     // 默认先看首页；设置里关掉后沿用上次打开的笔记
     const startHome = localStorage.getItem('glimnote.startHome') !== '0';
     set({
@@ -518,7 +525,10 @@ export const useApp = create<AppState>((set, get) => ({
       current,
       notebooks,
       ready: true,
-      syncState: pendingLocal ? 'pending' : 'local',
+      // 已连接且没有待上传改动时就是「已同步」：如果先落到 'local'，
+      // 启动后的自动同步又可能被 5 分钟限频直接跳过，胶囊会一直显示「仅本地」，
+      // 直到用户点一下才变成「已同步」，看起来像同步坏了。
+      syncState: pendingLocal ? 'pending' : connectedNow ? 'synced' : 'local',
       view: startHome
         ? { type: 'smart', value: 'home' }
         : current
@@ -616,7 +626,29 @@ export const useApp = create<AppState>((set, get) => ({
     if (get().tasksLoaded && !force) return;
     set({ tasksLoading: true });
     try {
-      const tasks = await repo.loadTasks();
+      let tasks = await repo.loadTasks();
+      // 逾期整理：最老的那条冻结成欠账，其余顺延到下一次，并保证系列里有未来任务。
+      // 列表、首页统计和到点提醒都直接用整理后的结果，不用等用户去点「完成 / 跳过」。
+      const plan = planRepeatRollover(tasks);
+      if (plan.updates.length || plan.creates.length) {
+        const byId = new Map(plan.updates.map((t) => [t.id, t]));
+        tasks = [...plan.creates, ...tasks.map((t) => byId.get(t.id) || t)];
+        for (const task of plan.updates) {
+          try {
+            await repo.writeTask(task);
+          } catch (e) {
+            console.warn('roll repeat task failed', e);
+          }
+        }
+        for (const task of plan.creates) {
+          try {
+            await repo.writeTask(task);
+          } catch (e) {
+            console.warn('create next repeat task failed', e);
+          }
+        }
+        get().markPending();
+      }
       // 别的设备新建的分类名只存在任务文件里，加载时补进本机列表（顺序/颜色仍按本机）
       const merged = mergeCategories(
         get().categories,
@@ -731,6 +763,34 @@ export const useApp = create<AppState>((set, get) => ({
     }
     if (!done || !task.repeat) return;
 
+    // 同系列已经有更靠后的「下一次」：这次是欠账，销账即可，别再生成一条
+    if (hasLaterOpenRepeat(get().tasks, task)) {
+      const later = get().tasks.find(
+        (t) =>
+          t.id !== id &&
+          t.status !== 'done' &&
+          !t.deletedAt &&
+          !t.conflict &&
+          (t.seriesId || t.id) === (task.seriesId || task.id) &&
+          !!t.due &&
+          t.due > (task.due || ''),
+      );
+      const laterDue = later?.due && later.due >= dateKey() ? later.due : null;
+      get().toast(
+        laterDue ? `已完成这次欠账，下一次：${shortDateWithWeekday(laterDue)}` : '已完成这次欠账',
+        'success',
+        {
+          label: '撤销',
+          run: () => {
+            void get().undoRepeatComplete(id, null);
+          },
+        },
+        undefined,
+        8000,
+      );
+      return;
+    }
+
     // 循环任务：完成这次后立即生成下一次；逾期很久也只生成未来最近的一次
     const nextDue = nextRepeatDate(task);
     if (!nextDue) {
@@ -787,6 +847,34 @@ export const useApp = create<AppState>((set, get) => ({
       return;
     }
 
+    // 同系列已经有更靠后的「下一次」：跳过的是欠账，系列不用再补一条
+    if (hasLaterOpenRepeat(get().tasks, task)) {
+      const later = get().tasks.find(
+        (t) =>
+          t.id !== id &&
+          t.status !== 'done' &&
+          !t.deletedAt &&
+          !t.conflict &&
+          (t.seriesId || t.id) === (task.seriesId || task.id) &&
+          !!t.due &&
+          t.due > (task.due || ''),
+      );
+      const laterDue = later?.due && later.due >= dateKey() ? later.due : null;
+      get().toast(
+        laterDue ? `已跳过这次欠账，下一次：${shortDateWithWeekday(laterDue)}` : '已跳过这次欠账',
+        'info',
+        {
+          label: '撤销',
+          run: () => {
+            void get().undoRepeatComplete(id, null, true);
+          },
+        },
+        undefined,
+        8000,
+      );
+      return;
+    }
+
     const nextDue = nextRepeatDate(task);
     if (!nextDue) {
       get().toast('已跳过本次；这个循环已经结束', 'info');
@@ -818,6 +906,54 @@ export const useApp = create<AppState>((set, get) => ({
       undefined,
       8000,
     );
+  },
+
+  /**
+   * 循环任务逾期整理：冻结一条欠账、顺延「下一次」，并在缺未来任务时补一条。
+   * 应用一直开着时由提醒轮询定期调用；启动 / 重新读盘时在 loadTasks 里同步做一遍。
+   */
+  async advanceOverdueRepeats(now = new Date()) {
+    if (repeatRollRunning) return 0;
+    repeatRollRunning = true;
+    try {
+      const plan = planRepeatRollover(get().tasks, now);
+      if (!plan.updates.length && !plan.creates.length) return 0;
+      const byId = new Map(plan.updates.map((t) => [t.id, t]));
+      const createdIds = new Set(plan.creates.map((t) => t.id));
+      // 先改内存，列表和提醒立刻按新日期走；写盘失败下次打开还会再整理
+      set({
+        tasks: [
+          ...plan.creates,
+          ...get().tasks.filter((t) => !createdIds.has(t.id)).map((t) => byId.get(t.id) || t),
+        ],
+      });
+      get().markPending();
+      let failed = false;
+      for (const task of plan.updates) {
+        // 写盘前取一次最新对象：期间用户可能刚好改了标题 / 备注
+        const latest = get().tasks.find((t) => t.id === task.id);
+        if (!latest) continue;
+        try {
+          await repo.writeTask(latest);
+        } catch (e) {
+          failed = true;
+          console.warn('roll repeat task failed', e);
+        }
+      }
+      for (const task of plan.creates) {
+        if (get().tasks.some((t) => t.id === task.id)) continue;
+        try {
+          await repo.writeTask(task);
+        } catch (e) {
+          failed = true;
+          console.warn('create next repeat task failed', e);
+        }
+      }
+      if (failed) get().toast('循环待办整理没写进磁盘，下次打开会再试', 'error');
+      return plan.updates.length + plan.creates.length;
+    } finally {
+      repeatRollRunning = false;
+    }
   },
 
   /** 结束循环：当前任务保留，只是以后不再生成 */

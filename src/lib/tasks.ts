@@ -114,6 +114,11 @@ export interface Task {
   remindBefore?: number[];
   /** 仅「跳过本次」写入；完成组里显示为已跳过 */
   skippedAt?: string;
+  /**
+   * 循环任务欠账汇总：这条任务从第一次错过起，一共漏了几次（含第一次）。
+   * 只写在系列里最老的那条逾期任务上；完成或跳过它就算销账。
+   */
+  missedCount?: number;
   tags: string[];
   noteId?: string;
   noteTitle?: string;
@@ -263,6 +268,7 @@ const KNOWN_TASK_KEYS = new Set([
   'seriesId',
   'remindBefore',
   'skippedAt',
+  'missedCount',
 ]);
 
 const TASK_FM_RE = /^﻿?---\r?\n([\s\S]*?)\r?\n---/;
@@ -353,6 +359,10 @@ export function parseTask(path: string, raw: string, fallbackTime = new Date().t
       : {}),
     remindBefore: remindBefore.length ? remindBefore : undefined,
     skippedAt: typeof fm.skippedAt === 'string' && fm.skippedAt ? fm.skippedAt : undefined,
+    missedCount:
+      Number.isInteger(Number(fm.missedCount)) && Number(fm.missedCount) >= 1
+        ? Number(fm.missedCount)
+        : undefined,
     tags: Array.isArray(fm.tags) ? fm.tags.map((t) => String(t).trim()).filter(Boolean) : [],
     noteId: typeof fm.noteId === 'string' && fm.noteId ? fm.noteId : undefined,
     noteTitle: typeof fm.noteTitle === 'string' && fm.noteTitle ? fm.noteTitle : undefined,
@@ -400,6 +410,8 @@ export function buildTaskFile(task: Task) {
   }
   if (task.remindBefore?.length) meta.push(`remindBefore: ${task.remindBefore.join(',')}`);
   if (task.skippedAt) meta.push(`skippedAt: ${task.skippedAt}`);
+  // 1 也要写：否则下次打开会把「下一次」漏掉的次数重复算进欠账
+  if (task.missedCount && task.missedCount >= 1) meta.push(`missedCount: ${task.missedCount}`);
   if (task.tags.length) meta.push(`tags: [${task.tags.map((t) => t.replace(/[,\]]/g, ' ')).join(', ')}]`);
   if (task.noteId) meta.push(`noteId: ${task.noteId}`);
   if (task.noteTitle) meta.push(`noteTitle: ${cleanTitle(task.noteTitle).replace(/\n/g, ' ')}`);
@@ -617,6 +629,8 @@ export function buildNextRepeatTask(task: Task, nextDue: string): Task {
     doneAt: undefined,
     prevStatus: undefined,
     skippedAt: undefined,
+    // 欠账次数只属于被冻结的那条，新的下一次不能继承
+    missedCount: undefined,
     deletedAt: undefined,
     deletedFrom: undefined,
     conflict: undefined,
@@ -624,6 +638,122 @@ export function buildNextRepeatTask(task: Task, nextDue: string): Task {
     path: taskPathOf(now, id),
     size: 0,
   };
+}
+
+/** 从 fromKey（含）数到今天之前，一共漏了几次；规则结束或找不到下一次就停 */
+function countMissedOccurrences(task: Task, fromKey: string, todayKey: string): number {
+  if (!task.repeat || !parseDateKey(fromKey)) return 0;
+  const every = normalizeRepeatEvery(task.repeatEvery);
+  let cursor = fromKey;
+  let count = 0;
+  for (let guard = 0; guard < 10000; guard += 1) {
+    if (cursor >= todayKey) break;
+    count += 1;
+    const next = stepRepeat(task, cursor, fromKey, every);
+    if (!next) break;
+    if (task.repeatUntil && next > task.repeatUntil) break;
+    cursor = next;
+  }
+  return count;
+}
+
+export interface RepeatRolloverPlan {
+  /** 需要写回的任务：欠账标记、下一次顺延 */
+  updates: Task[];
+  /** 需要新建的下一次任务（系列里还没有未来任务时） */
+  creates: Task[];
+}
+
+/**
+ * 循环任务逾期整理（「欠账 1 条 + 下一次」）：
+ * - 系列里最老的那条逾期任务冻结成欠账，记下总共错过几次，不再自动往后滚；
+ * - 其余逾期任务（通常是「下一次」那条）顺延到未来最近一次，漏掉的次数累加进欠账；
+ * - 系列里没有未来任务时补一条，保证到点提醒不断；
+ * - 每条系列最多两条未完成任务，不会越积越多。
+ *
+ * 只动还开着的循环任务；已完成 / 已跳过、冲突副本、规则已到期的不碰。
+ */
+export function planRepeatRollover(tasks: Task[], now = new Date()): RepeatRolloverPlan {
+  const todayKey = dateKey(now);
+  const nowIso = now.toISOString();
+  const groups = new Map<string, Task[]>();
+  for (const task of tasks) {
+    // 冲突副本留给用户处理：它的 id 是为列表去重临时改过的，自动回写会把文件写坏
+    if (!isOpenTask(task) || task.conflict || !task.repeat || !task.due) continue;
+    const series = task.seriesId || task.id;
+    const list = groups.get(series);
+    if (list) list.push(task);
+    else groups.set(series, [task]);
+  }
+
+  const updates: Task[] = [];
+  const creates: Task[] = [];
+  const knownIds = new Set(tasks.map((t) => t.id));
+
+  for (const series of groups.keys()) {
+    const list = groups.get(series)!;
+    const overdue = list
+      .filter((t) => t.due! < todayKey)
+      .sort((a, b) => (a.due! < b.due! ? -1 : a.due! > b.due! ? 1 : 0));
+    if (!overdue.length) continue;
+
+    // 已经记过数的欠账保持不变；否则把最老的那条逾期任务定为欠账
+    const rep = overdue.find((t) => (t.missedCount ?? 0) >= 1) || overdue[0];
+    let missed = rep.missedCount ?? countMissedOccurrences(rep, rep.due!, todayKey);
+    if (missed < 1) missed = 1;
+
+    // 其余逾期任务顺延到未来；它们漏掉的次数累加到欠账上
+    for (const task of overdue) {
+      if (task.id === rep.id) continue;
+      missed += Math.max(1, countMissedOccurrences(task, task.due!, todayKey));
+      const nextDue = nextRepeatDate(task, task.due, now);
+      if (nextDue && nextDue !== task.due) {
+        updates.push({
+          ...task,
+          due: nextDue,
+          dueTime: task.dueTime || '09:00',
+          updated: nowIso,
+        });
+      }
+    }
+
+    // 次数没变就不写盘：提醒轮询 20 秒一次，别把文件反复改写
+    if ((rep.missedCount ?? 0) !== missed) {
+      updates.push({ ...rep, missedCount: missed, updated: nowIso });
+    }
+
+    // 系列里没有任何未来任务：补一条，下一次提醒才接得上
+    const hasFuture =
+      list.some((t) => t.due! >= todayKey) ||
+      updates.some((t) => (t.seriesId || t.id) === series && t.id !== rep.id && t.due! >= todayKey);
+    if (!hasFuture) {
+      const nextDue = nextRepeatDate(rep, rep.due, now);
+      if (nextDue) {
+        const next = buildNextRepeatTask(rep, nextDue);
+        if (!knownIds.has(next.id)) {
+          knownIds.add(next.id);
+          creates.push(next);
+        }
+      }
+    }
+  }
+
+  return { updates, creates };
+}
+
+/** 同系列是否已经有一条更靠后的未完成任务：欠账完成时不需要再生成下一次 */
+export function hasLaterOpenRepeat(tasks: Task[], task: Task): boolean {
+  if (!task.repeat || !task.due) return false;
+  const series = task.seriesId || task.id;
+  return tasks.some(
+    (t) =>
+      t.id !== task.id &&
+      isOpenTask(t) &&
+      !t.conflict &&
+      (t.seriesId || t.id) === series &&
+      !!t.due &&
+      t.due > task.due!,
+  );
 }
 
 /** 「11 月 18 日（周二）」 */

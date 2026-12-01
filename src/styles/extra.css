@@ -111,15 +111,18 @@
   margin-bottom: 0.35em;
 }
 .preview-inner p {
-  margin: 0.85em 0;
+  margin: 0em 0;
 }
 .preview-inner ul,
 .preview-inner ol {
-  margin: 0.55em 0;
+  margin: 0em 0;
   padding-left: 1.5em;
 }
 .preview-inner li {
-  margin: 0.22em 0;
+  margin: 0em 0;
+}
+.preview-inner li > p {
+  margin: 0em 0;
 }
 .preview-inner li::marker {
   color: var(--text-3);
@@ -3135,18 +3138,27 @@
   background: var(--accent);
   pointer-events: none;
 }
-/* 高优先级用行尾「!」徽标，不和选中态抢左边缘 */
-.task-row.high::after {
-  content: '!';
-  position: absolute;
-  right: 9px;
-  top: 7px;
+/* 高优先级：元信息行末尾的红色实心胶囊，和右上角「更多」分开各占一处 */
+.task-pri-high {
+  margin-left: auto;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  background: var(--danger);
+  color: #fff;
   font-size: var(--fs-2xs);
-  font-weight: var(--fw-bold);
+  font-weight: 600;
   line-height: 1;
-  color: var(--danger);
-  /* 伪元素会跟着 .task-row 一起参与命中测试，盖住行尾「更多」按钮就点不动了 */
-  pointer-events: none;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+/* 元信息较长时允许换行，胶囊会被推到下一行右端，不压字 */
+.task-sub.with-pri {
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 .task-row.flash {
   animation: task-flash 800ms var(--ease-out);
@@ -3224,6 +3236,19 @@
 }
 .task-due.late {
   color: var(--danger);
+}
+/* 循环欠账徽标：提示这条任务背后还压着几次没做的循环 */
+.task-missed {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+  font-size: var(--fs-2xs);
+  line-height: 1.7;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 /* 状态字样：待整理是灰的（还没想好），跟进中用暖色（正在推进） */
 .task-status {
@@ -5549,7 +5574,7 @@ button.ext-link {
 }
 .rich-content ul,
 .rich-content ol {
-  margin: 0.55em 0;
+  margin: 0em 0;
   padding-left: 1.5em;
 }
 .rich-content li {
@@ -5563,7 +5588,7 @@ button.ext-link {
 }
 .rich-content li > ul,
 .rich-content li > ol {
-  margin: 0.3em 0;
+  margin: 0em 0;
 }
 
 /* 引用：细竖线 + 极浅底色，不抢正文 */

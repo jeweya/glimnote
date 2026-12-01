@@ -497,6 +497,8 @@ export function TaskPanel() {
     const pending = pendingDone.has(task.id);
     const checked = task.status === 'done' || pending;
     const late = !checked && Boolean(task.due) && dueLabel(task.due!, now).startsWith('已过期');
+    // 高优先级改成元信息行末尾的红色实心胶囊：右上角「更多」不再和它抢位置
+    const showPriority = !checked && task.priority === 'high';
     const subParts: ReactNode[] = [];
     // 分类标签放最前：在侧栏按分类切换时，回来扫一眼就能确认每条属于哪类
     if (task.category) {
@@ -552,6 +554,17 @@ export function TaskPanel() {
           </span>,
         );
       }
+      if (!checked && task.missedCount && task.missedCount >= 1) {
+        subParts.push(
+          <span
+            key="missed"
+            className="task-missed"
+            title={tr('这是循环任务欠账，含之前错过的 {n} 次；完成后只销这一次欠账', { n: task.missedCount })}
+          >
+            {tr('错过 {n} 次', { n: task.missedCount })}
+          </span>,
+        );
+      }
       if (task.repeat) {
         subParts.push(
           <span key="repeat" className="task-repeat" title={tr('循环：{rule}', { rule: repeatSummary(task) })}>
@@ -578,7 +591,6 @@ export function TaskPanel() {
         className={cn(
           'task-row',
           active && 'active',
-          task.priority === 'high' && !checked && 'high',
           checked && 'done',
           opts.done && 'no-check',
           opts.flash && 'flash',
@@ -612,14 +624,19 @@ export function TaskPanel() {
             {taskTitle(task)}
             {task.conflict && <span className="task-flag">{tr('冲突副本')}</span>}
           </div>
-          {subParts.length ? (
-            <div className="task-sub">
+          {subParts.length || showPriority ? (
+            <div className={cn('task-sub', showPriority && 'with-pri')}>
               {subParts.map((part, i) => (
                 <Fragment key={i}>
                   {i > 0 && <span className="task-dot">·</span>}
                   {part}
                 </Fragment>
               ))}
+              {showPriority && (
+                <span className="task-pri-high" title={tr('高优先级')}>
+                  {tr(PRIORITY_LABEL.high)}
+                </span>
+              )}
             </div>
           ) : null}
         </div>

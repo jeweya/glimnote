@@ -33,9 +33,13 @@ import * as repo from '../lib/repo';
 import { desktop, type SystemApp } from '../lib/desktop';
 import {
   applyTaskPatch,
+  buildNextRepeatTask,
   dueLabel,
   groupTasks,
+  hasLaterOpenRepeat,
   isOpenTask,
+  nextRepeatDate,
+  PRIORITY_LABEL,
   parseQuickTaskInput,
   taskTitle,
   type Task,
@@ -622,13 +626,37 @@ export function CardApp() {
       doneAt: new Date().toISOString(),
       updated: new Date().toISOString(),
     };
+    // 循环任务勾掉这次时要顺手写下一次：浮窗单独用时也要保持系列不断，
+    // 不能只等主窗口那边补生成（主窗口没开时这一段就丢了）。
+    // 但同系列已经有更靠后的「下一次」时，这次勾掉的是欠账，不再补一条。
+    let generated: Task | null = null;
+    if (task.repeat && !hasLaterOpenRepeat(tasks, task)) {
+      const nextDue = nextRepeatDate(task);
+      if (nextDue) {
+        const next = buildNextRepeatTask(task, nextDue);
+        if (!tasks.some((t) => t.id === next.id)) generated = next;
+      }
+    }
     // 先让勾选动画落下来，再把行移走，避免点完像是什么都没发生
     setTasks((prev) => prev.map((t) => (t.id === task.id ? done : t)));
     try {
       await repo.saveTask(done);
+      if (generated) {
+        try {
+          await repo.writeTask(generated);
+        } catch (e) {
+          // 这一次已经完成并落盘；下一次没写进去时提示一下，别让系列悄悄断掉
+          console.warn('create next repeat task failed', e);
+          generated = null;
+          say(tr('下一次循环没写进磁盘'));
+        }
+      }
       void bridge?.cardChanged?.();
       window.setTimeout(() => {
-        setTasks((prev) => prev.filter((t) => t.id !== task.id));
+        setTasks((prev) => [
+          ...(generated ? [generated] : []),
+          ...prev.filter((t) => t.id !== task.id),
+        ]);
       }, 420);
     } catch {
       setTasks((prev) => prev.map((t) => (t.id === task.id ? task : t)));
@@ -1371,6 +1399,14 @@ export function CardApp() {
                                   <CalendarDays size={11} strokeWidth={1.9} />
                                   {task.due ? dueLabel(task.due, now) : tr('加日期')}
                                 </button>
+                                {!late ? null : task.missedCount && task.missedCount >= 1 ? (
+                                  <span
+                                    className="card-missed"
+                                    title={tr('这是循环任务欠账，含之前错过的 {n} 次；完成后只销这一次欠账', { n: task.missedCount })}
+                                  >
+                                    {tr('错过 {n} 次', { n: task.missedCount })}
+                                  </span>
+                                ) : null}
                                 {task.due ? (
                                   timeEdit === task.id ? (
                                     <input
@@ -1406,6 +1442,11 @@ export function CardApp() {
                                     </button>
                                   )
                                 ) : null}
+                                {task.priority === 'high' && (
+                                  <span className="task-pri-high" title={tr('高优先级')}>
+                                    {tr(PRIORITY_LABEL.high)}
+                                  </span>
+                                )}
                               </div>
                             </div>
                             <button

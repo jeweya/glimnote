@@ -37,13 +37,14 @@ import { usePrivacy } from '../store/privacy';
 import { folderHasLock, noteNeedsPassword } from '../lib/privacy';
 import { useT } from '../lib/i18n';
 
-type AllRange = 'all' | 'today' | 'week' | 'month';
+type AllRange = 'all' | 'today' | 'week' | 'month' | 'pinned';
 
 const ALL_RANGES: { key: AllRange; label: string }[] = [
   { key: 'all', label: '全部' },
   { key: 'today', label: '今日' },
   { key: 'week', label: '近 7 天' },
   { key: 'month', label: '近 1 月' },
+  { key: 'pinned', label: '置顶' },
 ];
 
 /** 按「最后修改时间」筛选；今日 / 近 7 天 / 近 1 月都从当天零点往前算，避免半天误差 */
@@ -110,9 +111,10 @@ export function NoteList() {
     return visibleNotes(notes, view as View, query);
   }, [isTrash, trash, notes, view, query, calendar, day]);
 
-  // 「全部笔记」里的时间筛选和搜索是叠加的：先按关键词搜，再按修改时间收窄
+  // 「全部笔记」里的筛选和搜索是叠加的：先按关键词搜，再按时间或置顶收窄
   const list = useMemo(() => {
     if (!isAllView || allRange === 'all') return baseList;
+    if (allRange === 'pinned') return baseList.filter((n) => n.pinned);
     const cutoff = rangeCutoff(allRange);
     return baseList.filter((n) => +new Date(n.updated) >= cutoff);
   }, [baseList, isAllView, allRange]);

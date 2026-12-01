@@ -17,7 +17,7 @@ export const INDEX_ASSETS_DIR = `${ROOT}/assets`;
 const INDEX_PATH = `${ROOT}/.glimnote/assets-index.json`;
 /** 老版本把表放在本机目录里，第一次读到时搬进同步区 */
 const LEGACY_INDEX_PATH = `${ROOT}/.glimnote/local/assets-index.json`;
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 /** 更老版本把「已上传」记录存在 localStorage，读到后搬进表里 */
 const LEGACY_UPLOADED_KEY = 'glimnote.assets.uploaded';
 /** 两次全量对账之间的最短间隔：应用内的增删会直接改表，这里只兜底外部改动 */
@@ -26,6 +26,14 @@ const RECONCILE_TTL = 5 * 60 * 1000;
 const FORGOTTEN_TTL = 30 * 24 * 60 * 60 * 1000;
 
 export type AssetRefs = Record<string, number>;
+
+/** 素材库的分类：单选树，靠 parentId 组成多级目录；id 稳定，改名不会丢归属 */
+export interface MediaCategory {
+  id: string;
+  name: string;
+  parentId?: string;
+  updatedAt: string;
+}
 
 export interface AssetEntry {
   /** 相对仓库根：assets/年/月/哈希-名.png */
@@ -38,6 +46,18 @@ export interface AssetEntry {
   uploadedAt?: string;
   /** 笔记 id → 这篇笔记里指向本资源的链接数；空对象表示没人引用 */
   refs: AssetRefs;
+  /** ---------- 素材库附加信息（v3 起） ---------- */
+  /** 用户改过的展示名；为空时沿用文件名 */
+  title?: string;
+  /** 备注 */
+  note?: string;
+  tags: string[];
+  categoryId?: string;
+  favorite?: boolean;
+  /** 第一次进入素材库的时间 */
+  addedAt?: string;
+  /** 附加信息最后一次改动时间，多设备合并时用它判断谁更新 */
+  metaAt?: string;
 }
 
 interface StoredEntry {
@@ -47,12 +67,20 @@ interface StoredEntry {
   /** 用户点过「从列表移除」的时间：比上传时间新就不再显示云端地址 */
   forgottenAt?: string;
   refs?: AssetRefs;
+  title?: string;
+  note?: string;
+  tags?: string[];
+  categoryId?: string;
+  favorite?: boolean;
+  addedAt?: string;
+  metaAt?: string;
 }
 
 interface IndexFile {
   v: number;
   updatedAt: string;
   assets: Record<string, StoredEntry>;
+  categories: MediaCategory[];
 }
 
 let cache: Map<string, AssetEntry> | null = null;
@@ -74,7 +102,56 @@ function toEntry(rel: string, stored: StoredEntry, local: boolean): AssetEntry {
     ...(stored.uploaded ? { uploaded: stored.uploaded } : {}),
     ...(stored.uploadedAt ? { uploadedAt: stored.uploadedAt } : {}),
     refs,
+    ...(stored.title ? { title: stored.title } : {}),
+    ...(stored.note ? { note: stored.note } : {}),
+    tags: cleanTags(stored.tags),
+    ...(stored.categoryId ? { categoryId: stored.categoryId } : {}),
+    ...(stored.favorite ? { favorite: true } : {}),
+    ...(stored.addedAt ? { addedAt: stored.addedAt } : {}),
+    ...(stored.metaAt ? { metaAt: stored.metaAt } : {}),
   };
+}
+
+const TAG_MAX = 24;
+const TAG_COUNT_MAX = 30;
+
+/** 标签统一去空白、去重、限长；顺手挡掉只由空白组成的标签 */
+export function cleanTags(tags: unknown): string[] {
+  if (!Array.isArray(tags)) return [];
+  const out: string[] = [];
+  for (const raw of tags) {
+    if (typeof raw !== 'string') continue;
+    const tag = raw.trim().slice(0, TAG_MAX);
+    if (!tag || out.includes(tag)) continue;
+    out.push(tag);
+    if (out.length >= TAG_COUNT_MAX) break;
+  }
+  return out;
+}
+
+function cleanCategories(list: unknown): MediaCategory[] {
+  if (!Array.isArray(list)) return [];
+  const out: MediaCategory[] = [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<MediaCategory>;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, 60) : '';
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      ...(typeof item.parentId === 'string' && item.parentId && item.parentId !== id
+        ? { parentId: item.parentId }
+        : {}),
+      updatedAt: typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : new Date().toISOString(),
+    });
+  }
+  // 父级不存在时提成顶层，避免分类树里出现永远展开不了的孤儿
+  const ids = new Set(out.map((item) => item.id));
+  return out.map((item) => (item.parentId && !ids.has(item.parentId) ? { ...item, parentId: undefined } : item));
 }
 
 /** 老版本存在 localStorage 里的上传记录：搬进登记表后就地删掉 */
@@ -99,11 +176,13 @@ function takeLegacyUploaded(): Record<string, { url: string; at?: string; size?:
   }
 }
 
-async function parseIndex(text: string): Promise<Record<string, StoredEntry> | null> {
+async function parseIndex(
+  text: string,
+): Promise<{ assets: Record<string, StoredEntry>; categories: MediaCategory[] } | null> {
   try {
     const parsed = JSON.parse(text) as Partial<IndexFile> | null;
     if (parsed && typeof parsed === 'object' && parsed.assets && typeof parsed.assets === 'object') {
-      return parsed.assets;
+      return { assets: parsed.assets, categories: cleanCategories(parsed.categories) };
     }
   } catch {
     /* 表不存在或坏掉：交给调用方从空白开始 */
@@ -111,22 +190,32 @@ async function parseIndex(text: string): Promise<Record<string, StoredEntry> | n
   return null;
 }
 
+/** 分类表：和资源记录存在同一个 JSON 里，同步、合并都走同一条通道 */
+let categoryCache: MediaCategory[] | null = null;
+
 async function readIndex(): Promise<IndexFile> {
-  let assets: Record<string, StoredEntry> | null = null;
+  let parsed: { assets: Record<string, StoredEntry>; categories: MediaCategory[] } | null = null;
   try {
-    assets = await parseIndex(await readText(INDEX_PATH));
+    parsed = await parseIndex(await readText(INDEX_PATH));
   } catch {
     /* 没有这张表 */
   }
-  if (!assets) {
+  if (!parsed) {
     try {
-      assets = await parseIndex(await readText(LEGACY_INDEX_PATH));
-      if (assets) legacySource = true;
+      parsed = await parseIndex(await readText(LEGACY_INDEX_PATH));
+      if (parsed) legacySource = true;
     } catch {
       /* 也没有旧表 */
     }
   }
-  const index: IndexFile = { v: INDEX_VERSION, updatedAt: '', assets: assets || {} };
+  const index: IndexFile = {
+    v: INDEX_VERSION,
+    updatedAt: '',
+    assets: parsed?.assets || {},
+    categories: parsed?.categories || [],
+  };
+  // 第一次读到表时把分类装进缓存；之后分类由 saveMediaCategories 主动维护
+  if (categoryCache === null) categoryCache = index.categories;
 
   const legacy = takeLegacyUploaded();
   for (const [rel, value] of Object.entries(legacy)) {
@@ -144,6 +233,7 @@ async function readIndex(): Promise<IndexFile> {
 function writeIndex(index: IndexFile): Promise<void> {
   index.v = INDEX_VERSION;
   index.updatedAt = new Date().toISOString();
+  index.categories = categoryCache || index.categories || [];
   const body = JSON.stringify(index);
   writeChain = writeChain
     .catch(() => {
@@ -229,6 +319,104 @@ export async function ensureAssetIndex(force = false): Promise<AssetEntry[]> {
   return enqueue(() => reconcile());
 }
 
+export interface MediaIndex {
+  assets: AssetEntry[];
+  categories: MediaCategory[];
+}
+
+/**
+ * 素材库用的完整索引：资源记录 + 分类树。
+ * 资源由 ensureAssetIndex 对账；分类只在本会话第一次打开时读一次。
+ */
+export async function ensureMediaIndex(force = false): Promise<MediaIndex> {
+  const assets = await ensureAssetIndex(force);
+  if (categoryCache === null) {
+    await enqueue(async () => {
+      if (categoryCache !== null) return;
+      const index = await readIndex();
+      categoryCache = index.categories;
+    });
+  }
+  return { assets, categories: [...(categoryCache || [])] };
+}
+
+export async function getMediaCategories(): Promise<MediaCategory[]> {
+  const { categories } = await ensureMediaIndex();
+  return categories;
+}
+
+export interface MediaMetaPatch {
+  title?: string;
+  note?: string;
+  tags?: string[];
+  /** null 表示移出分类 */
+  categoryId?: string | null;
+  favorite?: boolean;
+  addedAt?: string;
+}
+
+/** 改标题 / 备注 / 标签 / 分类 / 收藏；一次读改写，metaAt 用来做多设备合并 */
+export async function updateAssetMeta(rel: string, patch: MediaMetaPatch): Promise<void> {
+  await mutate((assets) => {
+    const entry = assets[rel] || {};
+    if (patch.title !== undefined) {
+      const title = patch.title.trim().slice(0, 120);
+      if (title) entry.title = title;
+      else delete entry.title;
+    }
+    if (patch.note !== undefined) {
+      const note = patch.note.trim().slice(0, 4000);
+      if (note) entry.note = note;
+      else delete entry.note;
+    }
+    if (patch.tags !== undefined) {
+      const tags = cleanTags(patch.tags);
+      if (tags.length) entry.tags = tags;
+      else delete entry.tags;
+    }
+    if (patch.categoryId !== undefined) {
+      if (patch.categoryId) entry.categoryId = patch.categoryId;
+      else delete entry.categoryId;
+    }
+    if (patch.favorite !== undefined) {
+      if (patch.favorite) entry.favorite = true;
+      else delete entry.favorite;
+    }
+    if (patch.addedAt && !entry.addedAt) entry.addedAt = patch.addedAt;
+    entry.metaAt = new Date().toISOString();
+    assets[rel] = entry;
+    return [rel];
+  });
+}
+
+/** 整棵分类树保存；调用方负责检查重名和循环引用 */
+export async function saveMediaCategories(list: MediaCategory[]): Promise<MediaCategory[]> {
+  const clean = cleanCategories(list);
+  categoryCache = clean;
+  // 即使没有任何资源变化也要落盘，传空数组让 mutate 照常写入
+  await mutate(() => []);
+  return clean;
+}
+
+/** 删除分类（含子树由调用方展开），同时把这些资源清成「未分类」 */
+export async function removeMediaCategories(ids: string[]): Promise<void> {
+  const drop = new Set(ids);
+  if (!drop.size) return;
+  categoryCache = (categoryCache || []).filter((item) => !drop.has(item.id));
+  await mutate((assets) => {
+    const now = new Date().toISOString();
+    const touched: string[] = [];
+    for (const [rel, entry] of Object.entries(assets)) {
+      if (!entry.categoryId || !drop.has(entry.categoryId)) continue;
+      delete entry.categoryId;
+      entry.metaAt = now;
+      assets[rel] = entry;
+      touched.push(rel);
+    }
+    return touched;
+  });
+}
+
 async function reconcile(): Promise<AssetEntry[]> {
   const index = await readIndex();
   const files = await listFiles(INDEX_ASSETS_DIR);
@@ -291,9 +479,27 @@ export async function upsertAssetEntry(rel: string, size: number) {
   await mutate((assets) => {
     const entry = assets[rel] || {};
     entry.size = size;
+    if (!entry.addedAt) entry.addedAt = new Date().toISOString();
     assets[rel] = entry;
     return [rel];
   }, true);
+}
+
+/**
+ * 直接上传到七牛云、本机不留文件的资源：登记成「只在云端」。
+ * localHint 必须是 false，否则本次会话的缓存会把它当成有本地副本。
+ */
+export async function registerCloudAsset(rel: string, url: string, size?: number) {
+  await mutate((assets) => {
+    const entry = assets[rel] || {};
+    entry.uploaded = url;
+    entry.uploadedAt = new Date().toISOString();
+    if (size && size > 0) entry.size = size;
+    if (!entry.addedAt) entry.addedAt = entry.uploadedAt;
+    delete entry.forgottenAt;
+    assets[rel] = entry;
+    return [rel];
+  }, false);
 }
 
 /** 上传成功后记下云端地址；size 只在表里还没有大小时才用 */
@@ -302,6 +508,7 @@ export async function markUploadedEntry(rel: string, url: string, size?: number)
     const entry = assets[rel] || {};
     entry.uploaded = url;
     entry.uploadedAt = new Date().toISOString();
+    if (!entry.addedAt) entry.addedAt = entry.uploadedAt;
     delete entry.forgottenAt;
     if (size && size > 0) entry.size = size;
     assets[rel] = entry;
@@ -394,6 +601,7 @@ export async function replaceAllRefs(computed: Map<string, AssetRefs>) {
 /** 手动让下一次读取重新对账（同步完仓库、或用户要求刷新时） */
 export function invalidateAssetIndex() {
   cache = null;
+  categoryCache = null;
   lastReconcile = 0;
 }
 
@@ -402,6 +610,9 @@ export function invalidateAssetIndex() {
  *
  * 文件记录取并集；上传 / 移除按时间取最新的一次操作，避免另一台设备把已经
  * 移除的记录又带回来。引用计数不做精细合并——各设备启动时的全量校对公司正。
+ *
+ * 素材信息：标题 / 备注 / 分类 / 收藏取 metaAt 较新的一份；标签取两边并集，
+ * 多设备分别补的标签不会互相覆盖。分类树按 id 合并，同名不同 id 各自保留。
  */
 export function mergeAssetsIndexJson(ours: string, theirs: string): string | null {
   try {
@@ -430,11 +641,37 @@ export function mergeAssetsIndexJson(ours: string, theirs: string): string | nul
         entry.uploadedAt = new Date(last.at || Date.now()).toISOString();
       }
 
+      // 素材信息：更新时间较新的一份说了算；时间相同则优先有 metaAt 的一方
+      const xAt = Date.parse(x.metaAt || '') || 0;
+      const yAt = Date.parse(y.metaAt || '') || 0;
+      const meta = yAt > xAt ? y : x;
+      const other = meta === x ? y : x;
+      if (meta.title) entry.title = meta.title;
+      if (meta.note) entry.note = meta.note;
+      if (meta.categoryId) entry.categoryId = meta.categoryId;
+      if (meta.favorite) entry.favorite = true;
+      const added = [x.addedAt, y.addedAt].filter(Boolean).sort();
+      if (added[0]) entry.addedAt = added[0];
+      if (meta.metaAt) entry.metaAt = meta.metaAt;
+      const tags = cleanTags([...(meta.tags || []), ...(other.tags || [])]);
+      if (tags.length) entry.tags = tags;
+
       const refs: AssetRefs = { ...(x.refs || {}), ...(y.refs || {}) };
       if (Object.keys(refs).length) entry.refs = refs;
       assets[rel] = entry;
     }
-    const merged: IndexFile = { v: INDEX_VERSION, updatedAt: new Date().toISOString(), assets };
+
+    const categories: MediaCategory[] = [];
+    const byId = new Map<string, MediaCategory>();
+    for (const item of [...cleanCategories(a.categories), ...cleanCategories(b.categories)]) {
+      const prev = byId.get(item.id);
+      if (!prev || (Date.parse(item.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+        byId.set(item.id, item);
+      }
+    }
+    categories.push(...byId.values());
+
+    const merged: IndexFile = { v: INDEX_VERSION, updatedAt: new Date().toISOString(), assets, categories };
     return JSON.stringify(merged);
   } catch {
     return null;

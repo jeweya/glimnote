@@ -341,6 +341,11 @@ export function TaskDetail() {
               <span className={cn(!task.due && 'muted')}>{dueFullLabel(task.due, task.dueTime)}</span>
               <ChevronRight size={14} />
             </button>
+            {!done && task.missedCount && task.missedCount >= 1 ? (
+              <span className="td-time-hint warn">
+                {tr('循环欠账：含之前错过的 {n} 次，完成后只销这一次欠账', { n: task.missedCount })}
+              </span>
+            ) : null}
             {task.due ? (
               task.dueTime ? (
                 task.repeat ? (

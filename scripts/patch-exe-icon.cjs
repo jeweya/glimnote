@@ -49,8 +49,8 @@ if (infos.length > 0) {
   const info = infos[0];
   const language = info.getAllLanguagesForStringValues()[0] || { lang: 1033, codepage: 1200 };
   info.setStringValues(language, {
-    FileDescription: '萤光笔记 Glimnote',
-    ProductName: 'Glimnote',
+    FileDescription: '萤光笔记',
+    ProductName: '萤光笔记',
     CompanyName: 'Glimnote contributors',
     LegalCopyright: 'Copyright © 2026 萤光笔记 Glimnote',
     InternalName: 'Glimnote',

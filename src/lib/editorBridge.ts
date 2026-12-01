@@ -2,7 +2,7 @@ import type { EditorView } from '@codemirror/view';
 import { ROOT, writeBinary } from './storage';
 import { t } from './i18n';
 import { loadQiniuConfig, promptQiniuOnce, uploadQiniuFile } from './qiniu';
-import { upsertAssetEntry } from './assetIndex';
+import { registerCloudAsset, upsertAssetEntry } from './assetIndex';
 
 let active: EditorView | null = null;
 
@@ -163,7 +163,10 @@ export async function prepareImageAsset(
   let cloudUrl: string | null = null;
   if (cfg) {
     const { dir, name } = await assetLocation(named, 'png');
-    cloudUrl = await uploadQiniuFile(named, cfg, `${dir}/${name}`).catch(() => null);
+    const rel = `${dir}/${name}`;
+    cloudUrl = await uploadQiniuFile(named, cfg, rel).catch(() => null);
+    // 直传的资源本机没有文件，也要进素材库：登记成「只在云端」
+    if (cloudUrl) await registerCloudAsset(rel, cloudUrl, named.size).catch(() => {});
   }
 
   try {
@@ -250,7 +253,7 @@ async function compressImage(file: File): Promise<{ file: File; compressed: bool
 }
 
 /** 资源在仓库 / 存储空间里的路径：assets/年/月/内容哈希-文件名.扩展名 */
-async function assetLocation(file: File, fallbackExt = 'bin') {
+export async function assetLocation(file: File, fallbackExt = 'bin') {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   const hash = [...new Uint8Array(digest)]
@@ -316,7 +319,9 @@ export async function prepareAttachmentAsset(
   let cloudUrl: string | null = null;
   if (cfg) {
     const { dir, name } = await assetLocation(file);
-    cloudUrl = await uploadQiniuFile(file, cfg, `${dir}/${name}`).catch(() => null);
+    const rel = `${dir}/${name}`;
+    cloudUrl = await uploadQiniuFile(file, cfg, rel).catch(() => null);
+    if (cloudUrl) await registerCloudAsset(rel, cloudUrl, file.size).catch(() => {});
   }
 
   try {

@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://gitcode.com/jewey/glimnote/issues"
   },
-  "version": "0.1.25",
+  "version": "0.1.26",
   "type": "module",
   "main": "electron/main.cjs",
   "engines": {
@@ -27,7 +27,7 @@
     "electron:dev": "concurrently -k \"vite\" \"wait-on tcp:5174 && electron . --dev\"",
     "electron:start": "vite build && electron .",
     "electron:build": "npm run package:win",
-    "package:win": "vite build && electron-builder --win --x64 --dir && node scripts/build-installer.mjs && node scripts/verify-package.mjs",
+    "package:win": "node scripts/prepare-ocr.mjs && vite build && electron-builder --win --x64 --dir && node scripts/build-installer.mjs && node scripts/verify-package.mjs",
     "installer": "node scripts/build-installer.mjs",
     "release:win": "npm run package:win && npm run release:manifest && npm run release:verify && npm run release:folder",
     "release:verify": "node scripts/verify-package.mjs",
@@ -40,7 +40,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test:mcp": "node scripts/test-mcp-http.cjs && node scripts/test-mcp-ideas.mjs && node scripts/test-mcp-apps.mjs",
-    "test:ui": "npm run build && node scripts/test-mcp-ui.mjs"
+    "test:ui": "npm run build && node scripts/test-mcp-ui.mjs",
+    "prepare:ocr": "node scripts/prepare-ocr.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.1",
@@ -73,6 +74,7 @@
     "prettier": "^3.6.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "tesseract.js": "^5.1.1",
     "zustand": "^4.5.5"
   },
   "devDependencies": {

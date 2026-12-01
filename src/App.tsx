@@ -19,6 +19,7 @@ import { TaskPanel } from './components/TaskPanel';
 import { TaskDetail } from './components/TaskDetail';
 import { HomePage } from './components/HomePage';
 import { IdeasPanel } from './components/IdeasPanel';
+import { MediaLibrary } from './components/MediaLibrary';
 import { Palette } from './components/Palette';
 import { SettingsModal } from './components/SettingsModal';
 import { QiniuPrompt } from './components/QiniuPrompt';
@@ -498,12 +499,10 @@ export default function App() {
     };
   }, []);
 
-  // 窗口标题跟着笔记走：任务栏 / Alt+Tab 里能分清哪扇窗是哪篇
+  // 任务栏 / Alt+Tab 只显示应用名：不把当前笔记标题带到系统窗口标题上
   useEffect(() => {
-    // 主窗口和单篇窗口共用：任务栏 / Alt+Tab 里能分清哪扇窗是哪篇，切语言也会跟着更新
-    const brand = t('萤光笔记');
-    document.title = current ? `${currentLocked ? t('隐私笔记') : current.title || t('未命名笔记')} · ${brand}` : brand;
-  }, [current?.title, currentLocked, lang]);
+    document.title = t('萤光笔记');
+  }, [lang]);
 
   // 锁屏时也保留提醒调度：到点改走系统通知，不把待办标题画在锁屏上
   if (locked) {
@@ -537,14 +536,26 @@ export default function App() {
   const isTodo = view.type === 'smart' && view.value === 'todo';
   // 灵感没有编辑器，整块接管中栏与右栏
   const isIdeas = view.type === 'smart' && view.value === 'ideas';
+  // 素材库同样是整页：左栏保留，右侧全部交给它
+  const isLibrary = view.type === 'smart' && view.value === 'library';
 
   return (
     <div className={cn('app', focusMode && 'focus-mode')}>
       <TitleBar />
       <div className="main">
         <Sidebar />
-        {isHome ? <HomePage /> : isTodo ? <TaskPanel /> : isIdeas ? <IdeasPanel /> : <NoteList />}
-        {isHome ? null : isTodo ? <TaskDetail /> : isIdeas ? null : <EditorPane />}
+        {isHome ? (
+          <HomePage />
+        ) : isTodo ? (
+          <TaskPanel />
+        ) : isIdeas ? (
+          <IdeasPanel />
+        ) : isLibrary ? (
+          <MediaLibrary />
+        ) : (
+          <NoteList />
+        )}
+        {isHome ? null : isTodo ? <TaskDetail /> : isIdeas || isLibrary ? null : <EditorPane />}
         {focusMode && (
           <div className="focus-topbar">
             <span>{t('专注模式 · Esc 退出')}</span>

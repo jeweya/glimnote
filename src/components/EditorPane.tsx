@@ -332,11 +332,16 @@ export function EditorPane() {
       },
     },
     { label: t('打印 / 保存 PDF'), icon: <Printer size={14} />, onClick: () => void printNote(note) },
-    {
-      label: preview ? t('切回编辑') : t('阅读预览'),
-      icon: preview ? <PenLine size={14} /> : <Eye size={14} />,
-      onClick: togglePreview,
-    },
+    // 「阅读预览」入口暂时隐藏：相关功能与代码都保留，只是不再出现在「更多」菜单里
+    ...(false
+      ? [
+          {
+            label: preview ? t('切回编辑') : t('阅读预览'),
+            icon: preview ? <PenLine size={14} /> : <Eye size={14} />,
+            onClick: togglePreview,
+          },
+        ]
+      : []),
     {
       label: t('创建副本'),
       icon: <Copy size={14} />,

@@ -3,6 +3,7 @@
  */
 
 import { dailyTitleOf, dateKey, ideaTitle, parseDateKey, PRIORITY_LABEL, STATUS_LABEL } from './md.mjs';
+import { repeatSummary } from './repeat.mjs';
 import { APP_COLORS, HOME_COLORS, HOME_ICON_KEYS } from './appstore.mjs';
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -90,6 +91,19 @@ function taskSummary(t) {
     priorityLabel: PRIORITY_LABEL[t.priority] || t.priority,
     category: t.category,
     tags: t.tags,
+    repeat: t.repeat,
+    repeatText: repeatSummary(t) || undefined,
+    repeatEvery: t.repeatEvery,
+    repeatDays: t.repeatDays,
+    repeatDay: t.repeatDay,
+    repeatMonth: t.repeatMonth,
+    repeatUntil: t.repeatUntil,
+    seriesId: t.seriesId,
+    remindBefore: t.remindBefore,
+    notify: t.notify,
+    cloudPush: t.cloudPush,
+    skippedAt: t.skippedAt,
+    missedCount: t.missedCount,
     noteId: t.noteId,
     noteTitle: t.noteTitle,
     created: t.created,
@@ -557,7 +571,7 @@ const TOOLS = [
     name: 'create_task',
     title: '新建待办',
     description:
-      '新建一条待办并写入磁盘。不传 due 时为「待整理」；传 due 且未指定 status 时自动进「待办」。可关联笔记（noteId/noteTitle）。',
+      '新建一条待办并写入磁盘。不传 due 时为「待整理」；传 due 且未指定 status 时自动进「待办」。可关联笔记（noteId/noteTitle）；传 repeat 建立循环任务（没有 due 时自动补今天，没有 dueTime 时补 09:00）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -575,6 +589,35 @@ const TOOLS = [
         notes: str('备注正文（Markdown）'),
         noteId: str('关联笔记 id'),
         noteTitle: str('关联笔记标题'),
+        repeat: {
+          type: 'string',
+          enum: ['daily', 'weekly', 'monthly', 'yearly', 'workday'],
+          description: '循环频率；不传为一次性任务。workday 表示每个工作日（跳过周末与法定节假日）',
+        },
+        repeatEvery: { type: 'integer', minimum: 1, maximum: 99, description: '每隔几个周期一次，默认 1（如每 2 周）' },
+        repeatDays: {
+          type: 'array',
+          items: { type: 'integer', minimum: 1, maximum: 7 },
+          description: 'weekly 用：周几重复，ISO 1=周一 … 7=周日',
+        },
+        repeatDay: {
+          type: ['integer', 'string'],
+          description: 'monthly / yearly 用：月内第几天 1–31，或 "last" 表示当月最后一天',
+        },
+        repeatMonth: { type: 'integer', minimum: 1, maximum: 12, description: 'yearly 用：第几月' },
+        repeatUntil: str('循环结束日期 YYYY-MM-DD（含当天）；不填表示永不结束'),
+        remindBefore: {
+          type: 'array',
+          items: { type: 'integer', minimum: 1 },
+          description: '提前提醒的分钟数，如 [5, 30]；不填只到点提醒',
+        },
+        notify: {
+          type: 'array',
+          items: { type: 'string', enum: ['wecom', 'feishu', 'dingtalk'] },
+          description: '到点同时推送到哪些群机器人',
+        },
+        cloudPush: bool('纳入每日云端推送摘要'),
+        seriesId: str('循环系列 id；一般不用传，缺省用任务 id'),
       },
       required: ['title'],
       additionalProperties: false,
@@ -589,7 +632,7 @@ const TOOLS = [
     name: 'update_task',
     title: '更新待办',
     description:
-      '局部更新待办。due 传 null 或空字符串可清空日期；status 设为 inbox 会自动清空日期；设为 doing 表示跟进中。已完成任务改回 todo/doing 会清除 doneAt。',
+      '局部更新待办。due 传 null 或空字符串可清空日期；status 设为 inbox 会自动清空日期；设为 doing 表示跟进中。已完成任务改回 todo/doing 会清除 doneAt。repeat 传 null 关闭循环；循环任务完成时会自动生成下一次。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -605,6 +648,35 @@ const TOOLS = [
         notes: str('替换备注正文'),
         noteId: str('关联笔记 id；null 取消关联'),
         noteTitle: str('关联笔记标题；null 取消'),
+        repeat: {
+          type: ['string', 'null'],
+          enum: ['daily', 'weekly', 'monthly', 'yearly', 'workday', null],
+          description: '循环频率；null 或空串关闭循环',
+        },
+        repeatEvery: { type: ['integer', 'null'], minimum: 1, maximum: 99, description: '每隔几个周期一次；null 恢复默认 1' },
+        repeatDays: {
+          type: ['array', 'null'],
+          items: { type: 'integer', minimum: 1, maximum: 7 },
+          description: 'weekly 用：周几重复，ISO 1=周一 … 7=周日；空数组清空（按 due 的星期兜底）',
+        },
+        repeatDay: {
+          type: ['integer', 'string', 'null'],
+          description: 'monthly / yearly 用：月内第几天 1–31，或 "last" 表示最后一天',
+        },
+        repeatMonth: { type: ['integer', 'null'], minimum: 1, maximum: 12, description: 'yearly 用：第几月' },
+        repeatUntil: { type: ['string', 'null'], description: '循环结束日期 YYYY-MM-DD（含当天）；null 清空' },
+        remindBefore: {
+          type: ['array', 'null'],
+          items: { type: 'integer', minimum: 1 },
+          description: '提前提醒的分钟数，如 [5, 30]；空数组清空',
+        },
+        notify: {
+          type: ['array', 'null'],
+          items: { type: 'string', enum: ['wecom', 'feishu', 'dingtalk'] },
+          description: '群机器人通知渠道；空数组清空',
+        },
+        cloudPush: bool('纳入每日云端推送摘要'),
+        seriesId: { type: ['string', 'null'], description: '循环系列 id；一般不用传' },
       },
       additionalProperties: false,
     },
@@ -612,20 +684,44 @@ const TOOLS = [
     handler: async (args, store) => {
       const a = cleanArgs(args);
       const patch = {};
-      for (const key of ['title', 'status', 'priority', 'category', 'tags', 'notes', 'noteId', 'noteTitle']) {
+      for (const key of [
+        'title',
+        'status',
+        'priority',
+        'category',
+        'tags',
+        'notes',
+        'noteId',
+        'noteTitle',
+        'repeat',
+        'repeatEvery',
+        'repeatDays',
+        'repeatDay',
+        'repeatMonth',
+        'repeatUntil',
+        'remindBefore',
+        'notify',
+        'cloudPush',
+        'seriesId',
+      ]) {
         if (a[key] !== undefined) patch[key] = a[key];
       }
       if (a.due !== undefined) patch.due = a.due === null || a.due === '' ? null : a.due;
       if (a.dueTime !== undefined) patch.dueTime = a.dueTime === null || a.dueTime === '' ? null : a.dueTime;
       if (!Object.keys(patch).length) throw new Error('没有要更新的字段');
-      const task = await store.updateTask({ id: a.id, path: a.path }, patch);
-      return { updated: true, task: taskSummary(task) };
+      const { task, nextTask } = await store.updateTask({ id: a.id, path: a.path }, patch);
+      return {
+        updated: true,
+        task: taskSummary(task),
+        ...(nextTask ? { nextTask: taskSummary(nextTask) } : {}),
+      };
     },
   },
   {
     name: 'complete_task',
     title: '完成待办',
-    description: '把待办标记为已完成，记录完成时间与完成前状态（取消完成时可还原）。',
+    description:
+      '把待办标记为已完成，记录完成时间与完成前状态（取消完成时可还原）。循环任务会按规则自动生成下一次（返回 nextTask）。',
     inputSchema: {
       type: 'object',
       properties: { id: str('待办 id'), path: str('任务文件相对路径') },
@@ -634,8 +730,12 @@ const TOOLS = [
     annotations: WRITE,
     handler: async (args, store) => {
       const a = cleanArgs(args);
-      const task = await store.completeTask({ id: a.id, path: a.path });
-      return { completed: true, task: taskSummary(task) };
+      const { task, nextTask } = await store.completeTask({ id: a.id, path: a.path });
+      return {
+        completed: true,
+        task: taskSummary(task),
+        ...(nextTask ? { nextTask: taskSummary(nextTask) } : {}),
+      };
     },
   },
   {

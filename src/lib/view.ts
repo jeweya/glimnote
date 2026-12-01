@@ -10,6 +10,7 @@ export const SMART_LABELS: Record<string, { label: string; sub: string }> = {
   pinned: { label: '置顶', sub: '你标记为重要的笔记' },
   ideas: { label: '灵感', sub: '随手记下的碎片，整理后变成笔记或待办' },
   todo: { label: '待办', sub: '独立的任务清单，按截止日期整理' },
+  library: { label: '素材库', sub: '图片与附件统一管理、搜索与识别' },
   images: { label: '含图片', sub: '正文里插入过图片的笔记' },
   recent: { label: '最近 7 天', sub: '一周内修改过的笔记' },
   calendar: { label: '日历', sub: '按月查看日记与当天记录' },
@@ -44,6 +45,11 @@ export function isIdeasView(view: View) {
   return view.type === 'smart' && view.value === 'ideas';
 }
 
+/** 素材库是独立页面：整块接管列表与编辑区，由 MediaLibrary 自己排版 */
+export function isLibraryView(view: View) {
+  return view.type === 'smart' && view.value === 'library';
+}
+
 export function visibleNotes(notes: Note[], view: View, query: string) {
   if (view.type === 'trash') return [];
   if (isHomeView(view)) return [];
@@ -52,6 +58,8 @@ export function visibleNotes(notes: Note[], view: View, query: string) {
   if (isTodoView(view)) return [];
   // 灵感同样是独立的库，由 IdeasPanel 整块接管
   if (isIdeasView(view)) return [];
+  // 素材库没有笔记列表
+  if (isLibraryView(view)) return [];
   let pool = notes;
   if (view.type === 'notebook') {
     if (view.value && view.value !== 'all') {
