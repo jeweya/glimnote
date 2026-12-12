@@ -401,12 +401,10 @@ export function SettingsModal() {
     };
     // 点「去配置」的那一下可能早于本组件挂载，先看有没有留下的跳转标记
     if (consumeQiniuSectionJump()) {
-      setStorageTab('cloud');
       locate(120);
     }
     const onLocate = () => {
       consumeQiniuSectionJump();
-      setStorageTab('cloud');
       locate(60);
     };
     window.addEventListener(QINIU_SECTION_EVENT, onLocate);

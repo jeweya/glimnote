@@ -627,17 +627,33 @@ input:focus-visible,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   margin-bottom: 10px;
+}
+/* 标题再长也只占左侧剩余空间，右侧的新建 / 清空按钮保持完整尺寸 */
+.list-title-row > div:first-child {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .list-title {
   font-size: var(--fs-lg);
   font-weight: var(--fw-bold);
   letter-spacing: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .list-sub {
   font-size: var(--fs-xs);
   color: var(--text-3);
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.list-title-row > button {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .list-new {
   height: 32px;
@@ -652,6 +668,9 @@ input:focus-visible,
   transition:
     background-color var(--dur-micro),
     transform var(--dur-micro);
+}
+.list-new svg {
+  flex: 0 0 auto;
 }
 .list-new:hover {
   background: var(--accent-hover);
@@ -731,6 +750,38 @@ input:focus-visible,
   font-weight: var(--fw-medium, 500);
 }
 
+/* 笔记本里的排序切换：修改时间 / 标题 / 自定义顺序 */
+.list-sort-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 var(--sp-4) 8px;
+}
+.list-sort-row .list-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+/* 拖动到某一行的前面 / 后面时，用一条强调色细线标出落点 */
+.note-row.drop-before::after,
+.note-row.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.note-row.drop-before::after {
+  top: -3px;
+}
+.note-row.drop-after::after {
+  bottom: -3px;
+}
+
 .list-scroll {
   flex: 1;
   overflow-y: auto;
@@ -783,6 +834,10 @@ input:focus-visible,
 .note-row:hover .row-top,
 .note-row.trash .row-top {
   padding-right: 48px;
+}
+/* 自定义顺序下只剩「删除」一个按钮，不用给置顶留位置 */
+.note-row.manual-sort:hover .row-top {
+  padding-right: 28px;
 }
 .note-row .row-title {
   flex: 1;
@@ -1315,6 +1370,24 @@ input:focus-visible,
     transform: translateY(0);
   }
 }
+@keyframes drop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
 
 .modal {
   background: var(--surface);
@@ -1565,7 +1638,38 @@ input:focus-visible,
   z-index: 200;
   pointer-events: none;
 }
+/* 警告/错误放到顶部居中，和右下角的成功/信息分开，避免一闪而过的提示被忽略 */
+.toasts-top {
+  top: 56px;
+  bottom: auto;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  align-items: center;
+  z-index: 210;
+  max-width: min(600px, calc(100vw - 32px));
+}
+.toasts-top .toast {
+  min-width: min(340px, calc(100vw - 32px));
+  max-width: min(600px, calc(100vw - 32px));
+  padding: calc(var(--sp-3) + 2px) var(--sp-4);
+  border-width: 1px 1px 1px 3px;
+  box-shadow: var(--shadow-3);
+  animation: drop-in var(--dur-std) var(--ease-out);
+}
+.toasts-bottom .toast {
+  border-left-width: 3px;
+  box-shadow: var(--shadow-3);
+}
+.toasts-bottom .toast.success {
+  border-left-color: color-mix(in srgb, var(--success) 70%, transparent);
+}
+.toasts-bottom .toast.info {
+  border-left-color: color-mix(in srgb, var(--info) 55%, transparent);
+}
 .toast {
+  position: relative;
+  overflow: hidden;
   pointer-events: auto;
   min-width: 240px;
   max-width: 380px;
@@ -1582,6 +1686,45 @@ input:focus-visible,
 }
 .toast > svg {
   flex: 0 0 auto;
+}
+/* 顶部横幅：左侧色条 + 淡色底，比右下角提示更有存在感 */
+.toast.toast-alert.warn {
+  border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 7%, var(--surface));
+}
+.toast.toast-alert.error {
+  border-left-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+}
+.toast.toast-alert .t-text {
+  font-weight: var(--fw-medium, 500);
+}
+/* 倒计时进度：走完自动消失；鼠标停上去时暂停 */
+.toast .t-progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 2px;
+  background: var(--accent);
+  opacity: 0.75;
+  transform-origin: left center;
+  animation: toast-progress linear forwards;
+}
+.toast.success .t-progress {
+  background: var(--success);
+}
+.toast.info .t-progress {
+  background: var(--info);
+}
+.toast.warn .t-progress {
+  background: var(--warning);
+}
+.toast.error .t-progress {
+  background: var(--danger);
+}
+.toast.paused .t-progress {
+  animation-play-state: paused;
 }
 .toast .t-text {
   flex: 1 1 auto;

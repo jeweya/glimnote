@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
+  CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Cloud,
@@ -10,20 +13,27 @@ import {
   Download,
   FileInput,
   FileText,
+  Folder,
+  FolderPlus,
   FolderTree,
   Grid3x3,
+  GripVertical,
   HardDrive,
   Image as ImageIcon,
   Images,
+  Layers,
   LayoutGrid,
   Loader2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   ScanSearch,
   ScanText,
   Search,
+  SlidersHorizontal,
   Star,
+  StickyNote,
   Tags,
   Trash2,
   X,
@@ -39,29 +49,42 @@ import {
   markAssetUploaded,
   uploadLocalAsset,
 } from '../lib/assetLibrary';
-import { cleanTags } from '../lib/assetIndex';
+import { cleanTags, registerCloudAsset } from '../lib/assetIndex';
 import { isQiniuEnabled } from '../lib/qiniu';
 import { loadAssetUrl } from '../lib/rich/assetUrls';
 import { desktop } from '../lib/desktop';
 import {
   DEFAULT_MEDIA_FILTERS,
   MEDIA_CHANGED_EVENT,
+  addMediaToGroup,
   addTagsToMedia,
   assignMediaCategory,
   cachedOriginalUrl,
+  captionMedia,
   categoryLabel,
   cloudThumbUrl,
+  coverGroupMedia,
+  createFolder,
   createMediaCategory,
   deleteMediaCategory,
+  describeMediaGroup,
+  dissolveGroup,
   filterMedia,
   findSimilarMedia,
   forgetCloudMedia,
+  groupMediaItems,
+  groupMembersOf,
   hashBlob,
   hashMedia,
   loadMediaCatalog,
+  markdownForGroup,
   markdownForMedia,
+  moveMediaGroup,
   publicUrlOf,
+  removeMediaFromGroup,
   renameMediaCategory,
+  renameMediaGroup,
+  reorderGroupMedia,
   retireLocalMedia,
   retireUploadedLocal,
   tagCounts,
@@ -70,6 +93,7 @@ import {
   uploadMediaFile,
   type MediaCategory,
   type MediaFilters,
+  type MediaGroup,
   type MediaItem,
   type MediaKind,
   type MediaSort,
@@ -205,8 +229,10 @@ interface SimilarState {
 }
 
 type MediaGridSize = 'large' | 'small';
+type MediaGroupMode = 'group' | 'flat';
 
 const GRID_SIZE_KEY = 'glimnote.mediaGrid';
+const GROUP_MODE_KEY = 'glimnote.mediaGroupMode';
 const PAGE_SIZE = 60;
 
 /** 记住用户选的大图 / 小图；读不到或写坏时回落到现在的大图 */
@@ -216,6 +242,34 @@ function initialGridSize(): MediaGridSize {
   } catch {
     return 'large';
   }
+}
+
+/** 默认按组展示；用户切到平铺后记住选择 */
+function initialGroupMode(): MediaGroupMode {
+  try {
+    return localStorage.getItem(GROUP_MODE_KEY) === 'flat' ? 'flat' : 'group';
+  } catch {
+    return 'group';
+  }
+}
+
+/** 网格里的一个展示单元：普通素材，或一个文件夹（图组） */
+type MediaUnit =
+  | { key: string; kind: 'item'; item: MediaItem }
+  | { key: string; kind: 'group'; group: MediaGroup };
+
+/** 文件夹卡片要用的汇总信息：图片数、子文件夹数、封面预览、整棵子树的图片 rel */
+interface FolderStats {
+  /** 子树里的图片总数 */
+  images: number;
+  /** 直属子文件夹数量 */
+  folders: number;
+  /** 直接放在这个文件夹里的图片数 */
+  direct: number;
+  /** 最多三张封面预览，先取自己的图片，不够再从子文件夹补 */
+  preview: MediaItem[];
+  /** 整棵子树里的全部图片 rel，用于「选择整个文件夹」 */
+  rels: string[];
 }
 
 /** 页码只列首尾和当前附近的几页，中间用省略号，避免几十页时把底栏撑爆 */
@@ -239,24 +293,50 @@ export function MediaLibrary() {
   const current = useApp((s) => s.current);
   const updateContent = useApp((s) => s.updateContent);
 
-  const [catalog, setCatalog] = useState<{ items: MediaItem[]; categories: MediaCategory[] }>({
+  const [catalog, setCatalog] = useState<{
+    items: MediaItem[];
+    categories: MediaCategory[];
+    groups: MediaGroup[];
+  }>({
     items: [],
     categories: [],
+    groups: [],
   });
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState<MediaFilters>(DEFAULT_MEDIA_FILTERS);
   const [gridSize, setGridSize] = useState<MediaGridSize>(initialGridSize);
+  const [groupMode, setGroupMode] = useState<MediaGroupMode>(initialGroupMode);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [detailRel, setDetailRel] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ item: MediaItem; x: number; y: number } | null>(null);
   const [lightbox, setLightbox] = useState<MediaItem | null>(null);
   const [catOpen, setCatOpen] = useState(false);
+  /** 「筛选」菜单：类型、来源、分类、标签都收在这里 */
+  const [filterOpen, setFilterOpen] = useState(false);
   const [busy, setBusy] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [batchTag, setBatchTag] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<{ kind: 'local' | 'cloud'; rels: string[] } | null>(null);
+  /** 当前所在的文件夹；null 表示素材库根目录 */
+  const [folderId, setFolderId] = useState<string | null>(null);
+  const [groupDetailId, setGroupDetailId] = useState<string | null>(null);
+  const [groupDialog, setGroupDialog] = useState<{
+    rels: string[];
+    name: string;
+    note: string;
+    parentId: string | null;
+  } | null>(null);
+  const [groupPick, setGroupPick] = useState<{ rels: string[]; groupId: string } | null>(null);
+  const [groupTitleDraft, setGroupTitleDraft] = useState('');
+  const [groupNoteDraft, setGroupNoteDraft] = useState('');
+  const [captionDrafts, setCaptionDrafts] = useState<Record<string, string>>({});
+  const [confirmDissolve, setConfirmDissolve] = useState<string | null>(null);
+  /** 正在拖动调整顺序的图片 */
+  const [dragRel, setDragRel] = useState<string | null>(null);
+  /** 拖动时的落点：放到哪张图的前面 / 后面 */
+  const [dropHint, setDropHint] = useState<{ rel: string; after: boolean } | null>(null);
   const [similar, setSimilar] = useState<SimilarState | null>(null);
   const [similarBusy, setSimilarBusy] = useState(false);
   const [similarProgress, setSimilarProgress] = useState<{ done: number; total: number } | null>(null);
@@ -271,7 +351,20 @@ export function MediaLibrary() {
   const uploadRef = useRef<HTMLInputElement>(null);
   const similarRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const filterWrapRef = useRef<HTMLDivElement>(null);
+  const groupDetailRef = useRef<HTMLElement>(null);
   const ocrJob = useRef<{ id: string; rel: string } | null>(null);
+  /** 滑动刷选：按住左键划过缩略图连续选择；没移动时仍按单击打开详情 */
+  const paintRef = useRef<{
+    action: 'add' | 'remove';
+    moved: boolean;
+    startX: number;
+    startY: number;
+    startRels: string[];
+    visited: Set<string>;
+  } | null>(null);
+  const suppressClickRef = useRef(0);
+  const lastAnchorRef = useRef<string | null>(null);
 
   const reload = useCallback(
     async (force = false, quiet = false) => {
@@ -329,18 +422,11 @@ export function MediaLibrary() {
   }, [items]);
 
   const tags = useMemo(() => tagCounts(items), [items]);
-  // 正在筛选的标签可能排在 10 个之外：把它补到末尾，保证总有 chip 可以取消筛选
-  const shownTags = useMemo(() => {
-    const top = tags.slice(0, 10);
-    if (!filters.tag || top.some((row) => row.tag === filters.tag)) return top;
-    const active = tags.find((row) => row.tag === filters.tag);
-    return active ? [...top, active] : top;
-  }, [tags, filters.tag]);
   const options = useMemo(() => categoryOptions(catalog.categories), [catalog.categories]);
 
   const filtered = useMemo(
-    () => filterMedia(items, catalog.categories, filters),
-    [items, catalog.categories, filters],
+    () => filterMedia(items, catalog.categories, filters, catalog.groups),
+    [items, catalog.categories, catalog.groups, filters],
   );
   const byRel = useMemo(() => new Map(items.map((item) => [item.rel, item])), [items]);
   const visible = useMemo(() => {
@@ -349,19 +435,173 @@ export function MediaLibrary() {
       .filter((item) => similar.distances.has(item.rel))
       .sort((a, b) => (similar.distances.get(a.rel) || 0) - (similar.distances.get(b.rel) || 0));
   }, [filtered, similar]);
+  // 全选 / Shift 连选都按当前筛选结果的顺序来，跨页也能一次选完
+  const visibleRels = useMemo(() => visible.map((item) => item.rel), [visible]);
 
-  const pageCount = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
+  const groupsById = useMemo(
+    () => new Map(catalog.groups.map((group) => [group.id, group])),
+    [catalog.groups],
+  );
+  const groupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      if (item.groupId) counts.set(item.groupId, (counts.get(item.groupId) || 0) + 1);
+    }
+    return counts;
+  }, [items]);
+
+  /** 子文件夹按父级分组；根目录用空串做 key，名称按中文习惯排序 */
+  const folderChildren = useMemo(() => {
+    const map = new Map<string, MediaGroup[]>();
+    for (const group of catalog.groups) {
+      const parent = group.parentId && groupsById.has(group.parentId) ? group.parentId : '';
+      const list = map.get(parent) || [];
+      list.push(group);
+      map.set(parent, list);
+    }
+    for (const list of map.values()) list.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+    return map;
+  }, [catalog.groups, groupsById]);
+
+  /** 所有文件夹按树摊平并带缩进，移动到文件夹的下拉框共用 */
+  const folderRows = useMemo(() => {
+    const out: { group: MediaGroup; depth: number }[] = [];
+    const seen = new Set<string>();
+    const walk = (parent: string, depth: number) => {
+      for (const group of folderChildren.get(parent) || []) {
+        if (seen.has(group.id)) continue;
+        seen.add(group.id);
+        out.push({ group, depth });
+        walk(group.id, depth + 1);
+      }
+    };
+    walk('', 0);
+    // 数据坏掉形成环时把剩下的也列出来，别让文件夹凭空消失
+    for (const group of catalog.groups) {
+      if (!seen.has(group.id)) out.push({ group, depth: 0 });
+    }
+    return out;
+  }, [catalog.groups, folderChildren]);
+
+  /** 每个文件夹的汇总：图片总数、子文件夹数、封面和整棵子树的 rel */
+  const folderStats = useMemo(() => {
+    const map = new Map<string, FolderStats>();
+    const walk = (id: string): FolderStats => {
+      const cached = map.get(id);
+      if (cached) return cached;
+      const direct = groupMembersOf(items, id);
+      const children = folderChildren.get(id) || [];
+      const result: FolderStats = {
+        images: direct.length,
+        folders: children.length,
+        direct: direct.length,
+        preview: [...direct],
+        rels: direct.map((member) => member.rel),
+      };
+      // 先放进 map 占位：数据坏掉形成环时也能停下来
+      map.set(id, result);
+      for (const child of children) {
+        const sub = walk(child.id);
+        result.images += sub.images;
+        result.rels.push(...sub.rels);
+        if (result.preview.length >= 3) continue;
+        for (const member of sub.preview) {
+          if (result.preview.length >= 3) break;
+          if (!result.preview.some((row) => row.rel === member.rel)) result.preview.push(member);
+        }
+      }
+      result.preview = result.preview.slice(0, 3);
+      return result;
+    };
+    for (const group of catalog.groups) walk(group.id);
+    return map;
+  }, [catalog.groups, folderChildren, items]);
+
+  /** 从根目录到当前文件夹的面包屑 */
+  const folderPath = useMemo(() => {
+    if (!folderId) return [] as MediaGroup[];
+    const path: MediaGroup[] = [];
+    const seen = new Set<string>();
+    let current = groupsById.get(folderId);
+    while (current && !seen.has(current.id)) {
+      seen.add(current.id);
+      path.unshift(current);
+      current = current.parentId ? groupsById.get(current.parentId) : undefined;
+    }
+    return path;
+  }, [folderId, groupsById]);
+
+  // 搜索或筛选时退回平铺结果，避免结果散落在看不到的文件夹里
+  const hasActiveFilter = Boolean(
+    filters.query.trim() ||
+      filters.kind !== 'all' ||
+      filters.status !== 'all' ||
+      filters.categoryId ||
+      filters.tag ||
+      similar,
+  );
+  const flatDisplay = groupMode === 'flat' || Boolean(similar) || hasActiveFilter;
+  const folderView = groupMode === 'group' && !flatDisplay;
+  const currentStats = folderId ? folderStats.get(folderId) : undefined;
+
+  // 分页按「文件夹」算，避免一个文件夹被拆到两页
+  const units = useMemo<MediaUnit[]>(() => {
+    if (!folderView) return visible.map((item) => ({ key: `i:${item.rel}`, kind: 'item', item }));
+    const folders: MediaUnit[] = [];
+    // 文件夹排在前面，和文件管理器一致
+    for (const group of folderChildren.get(folderId || '') || []) {
+      folders.push({ key: `g:${group.id}`, kind: 'group', group });
+    }
+    const direct: MediaUnit[] = [];
+    for (const item of visible) {
+      if (item.groupId) {
+        // 只有直接放在当前文件夹里的图片才在这一层显示
+        if (folderId && item.groupId === folderId) direct.push({ key: `i:${item.rel}`, kind: 'item', item });
+        continue;
+      }
+      if (!folderId) direct.push({ key: `i:${item.rel}`, kind: 'item', item });
+    }
+    if (folderId) {
+      // 文件夹内图片按手动顺序显示；拖动调整的就是这个顺序，第一张是封面
+      const order = new Map(
+        groupMembersOf(items, folderId).map((member, index) => [member.rel, index]),
+      );
+      direct.sort((a, b) => {
+        const ia = a.kind === 'item' ? order.get(a.item.rel) ?? Number.MAX_SAFE_INTEGER : 0;
+        const ib = b.kind === 'item' ? order.get(b.item.rel) ?? Number.MAX_SAFE_INTEGER : 0;
+        return ia - ib;
+      });
+    }
+    return [...folders, ...direct];
+  }, [visible, folderView, folderChildren, folderId, items]);
+
+  /** 当前这一层能被全选 / 连选的图片：文件夹按整棵子树计算 */
+  const selectableRels = useMemo(() => {
+    if (!folderView) return visibleRels;
+    const out: string[] = [];
+    for (const unit of units) {
+      const rels =
+        unit.kind === 'item' ? [unit.item.rel] : folderStats.get(unit.group.id)?.rels || [];
+      for (const rel of rels) if (!out.includes(rel)) out.push(rel);
+    }
+    return out;
+  }, [folderView, visibleRels, units, folderStats]);
+
+  const allVisibleSelected =
+    selectableRels.length > 0 && selectableRels.every((rel) => selected.has(rel));
+
+  const pageCount = Math.max(1, Math.ceil(units.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount);
   // 只渲染当前页：几百上千张图时，全部挂到 DOM 上滚动会越来越卡
-  const pageItems = useMemo(
-    () => visible.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
-    [visible, safePage],
+  const pageUnits = useMemo(
+    () => units.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [units, safePage],
   );
 
   useEffect(() => {
-    // 筛选、排序或搜图结果变了就回第一页，别停在一个已经不存在的页上
+    // 筛选、排序、展示方式、当前文件夹或搜图结果变了就回第一页
     setPage(1);
-  }, [filters, similar]);
+  }, [filters, similar, groupMode, folderId]);
 
   useEffect(() => {
     if (page > pageCount) setPage(pageCount);
@@ -377,6 +617,28 @@ export function MediaLibrary() {
   const selectedHasUploaded = selectedLocal.some((item) => item.uploaded);
   const selectedHasFresh = selectedLocal.some((item) => !item.uploaded);
   const detail = detailRel ? byRel.get(detailRel) || null : null;
+  const groupDetail = groupDetailId
+    ? catalog.groups.find((group) => group.id === groupDetailId) || null
+    : null;
+  const groupDetailMembers = useMemo(
+    () => (groupDetail ? groupMembersOf(items, groupDetail.id) : []),
+    [groupDetail, items],
+  );
+
+  /** 移动到文件夹时排除自己和自己下面的整棵子树，避免把这一支剪断 */
+  const moveTargetRows = useMemo(() => {
+    if (!groupDetail) return [];
+    const excluded = new Set<string>([groupDetail.id]);
+    const walk = (id: string) => {
+      for (const child of folderChildren.get(id) || []) {
+        if (excluded.has(child.id)) continue;
+        excluded.add(child.id);
+        walk(child.id);
+      }
+    };
+    walk(groupDetail.id);
+    return folderRows.filter((row) => !excluded.has(row.group.id));
+  }, [groupDetail, folderChildren, folderRows]);
 
   /** 灯箱在当前筛选结果里的图片之间前后切换 */
   const lightboxList = useMemo(() => visible.filter((item) => item.image), [visible]);
@@ -403,7 +665,74 @@ export function MediaLibrary() {
   }, [detail?.rel]);
 
   useEffect(() => {
+    if (groupDetailId && !catalog.groups.some((group) => group.id === groupDetailId)) {
+      setGroupDetailId(null);
+    }
+  }, [catalog.groups, groupDetailId]);
+
+  // 当前文件夹被删掉（或同步过来不存在了）就退回根目录
+  useEffect(() => {
+    if (folderId && !groupsById.has(folderId)) setFolderId(null);
+  }, [folderId, groupsById]);
+
+  // 素材详情和图组详情共用右侧抽屉，同一时间只开一个
+  useEffect(() => {
+    if (detailRel) setGroupDetailId(null);
+  }, [detailRel]);
+
+  useEffect(() => {
+    if (groupDetailId) setDetailRel(null);
+  }, [groupDetailId]);
+
+  useEffect(() => {
+    if (!groupDetail) return;
+    setGroupTitleDraft(groupDetail.name);
+    setGroupNoteDraft(groupDetail.note || '');
+    setCaptionDrafts(
+      Object.fromEntries(groupDetailMembers.map((member) => [member.rel, member.groupCaption || ''])),
+    );
+    // 只在切换图组时重置草稿
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupDetail?.id]);
+
+  // 点图组详情以外的空白处关闭抽屉；弹窗、右键菜单、灯箱内部不触发
+  useEffect(() => {
+    if (!groupDetailId) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (groupDetailRef.current?.contains(target)) return;
+      if (target.closest('.overlay, .menu, .media-lightbox, .toasts')) return;
+      setGroupDetailId(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [groupDetailId]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      // Ctrl/Cmd + A：全选当前筛选结果；正在输入、或弹窗/详情打开时不抢快捷键
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'a' || e.key === 'A') && !typing) {
+        if (
+          confirmDelete ||
+          confirmDissolve ||
+          groupDialog ||
+          groupPick ||
+          lightbox ||
+          catOpen ||
+          groupDetailId ||
+          detailRel
+        ) {
+          return;
+        }
+        if (!selectableRels.length) return;
+        e.preventDefault();
+        setSelected(new Set(selectableRels));
+        return;
+      }
       if (lightbox && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         if (!lightboxList.length) return;
         e.preventDefault();
@@ -414,8 +743,24 @@ export function MediaLibrary() {
         return;
       }
       if (e.key !== 'Escape') return;
+      if (filterOpen) {
+        setFilterOpen(false);
+        return;
+      }
       if (confirmDelete) {
         setConfirmDelete(null);
+        return;
+      }
+      if (confirmDissolve) {
+        setConfirmDissolve(null);
+        return;
+      }
+      if (groupPick) {
+        setGroupPick(null);
+        return;
+      }
+      if (groupDialog) {
+        setGroupDialog(null);
         return;
       }
       if (lightbox) {
@@ -426,6 +771,10 @@ export function MediaLibrary() {
         setCatOpen(false);
         return;
       }
+      if (groupDetailId) {
+        setGroupDetailId(null);
+        return;
+      }
       if (detailRel) {
         setDetailRel(null);
         return;
@@ -434,9 +783,43 @@ export function MediaLibrary() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [catOpen, confirmDelete, detailRel, lightbox, lightboxList, selected]);
+  }, [
+    catOpen,
+    confirmDelete,
+    confirmDissolve,
+    detailRel,
+    filterOpen,
+    groupDialog,
+    groupPick,
+    groupDetailId,
+    lightbox,
+    lightboxList,
+    selected,
+    selectableRels,
+  ]);
+
+  // 点筛选面板外面就收起，不用额外来一下「关闭」
+  useEffect(() => {
+    if (!filterOpen) return;
+    const onDown = (event: PointerEvent) => {
+      if (filterWrapRef.current?.contains(event.target as Node)) return;
+      setFilterOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown);
+    return () => window.removeEventListener('pointerdown', onDown);
+  }, [filterOpen]);
 
   const patchFilters = (patch: Partial<MediaFilters>) => setFilters((prev) => ({ ...prev, ...patch }));
+
+  /** 清空搜索、筛选和以图搜图，回到文件夹 / 全部素材；排序偏好保留 */
+  const clearFilters = () => {
+    setSimilar(null);
+    setFilters((prev) => ({ ...DEFAULT_MEDIA_FILTERS, sort: prev.sort }));
+  };
+
+  /** 只清掉「筛选」菜单里的条件，搜索词和排序不动 */
+  const resetStructuredFilters = () =>
+    setFilters((prev) => ({ ...prev, kind: 'all', status: 'all', categoryId: null, tag: null }));
 
   useEffect(() => {
     if (!filters.tag) return;
@@ -455,6 +838,377 @@ export function MediaLibrary() {
     }
   };
 
+  const changeGroupMode = (mode: MediaGroupMode) => {
+    setGroupMode(mode);
+    try {
+      localStorage.setItem(GROUP_MODE_KEY, mode);
+    } catch {
+      // 存储不可用时记不住选择，但本次会话内仍然生效
+    }
+  };
+
+  /** 进入 / 返回文件夹；换层时清掉选择和详情，避免操作到上一层的东西 */
+  const enterFolder = (id: string | null) => {
+    setFolderId(id);
+    setSelected(new Set());
+    setDetailRel(null);
+    setGroupDetailId(null);
+  };
+
+  /** 在当前这一层新建一个空文件夹 */
+  const openNewFolderDialog = () => {
+    const siblings = folderChildren.get(folderId || '') || [];
+    setGroupDialog({
+      rels: [],
+      name: t('文件夹 {n}', { n: siblings.length + 1 }),
+      note: '',
+      parentId: folderId,
+    });
+  };
+
+  const toggleGroupSelected = (rels: string[]) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const all = rels.length > 0 && rels.every((rel) => next.has(rel));
+      for (const rel of rels) {
+        if (all) next.delete(rel);
+        else next.add(rel);
+      }
+      return next;
+    });
+  };
+
+  /** 批量栏「新建文件夹」：把选中的图片放进一个新文件夹，顺序按当前列表 */
+  const openGroupDialog = (rels: string[]) => {
+    const order = new Map(visible.map((item, index) => [item.rel, index]));
+    const images = rels
+      .filter((rel) => byRel.get(rel)?.image)
+      .sort(
+        (a, b) =>
+          (order.get(a) ?? Number.MAX_SAFE_INTEGER) - (order.get(b) ?? Number.MAX_SAFE_INTEGER),
+      );
+    if (!images.length) {
+      toast(t('至少选择一张图片才能新建文件夹'), 'warn');
+      return;
+    }
+    const siblings = folderChildren.get(folderId || '') || [];
+    setGroupDialog({
+      rels: images,
+      name: t('文件夹 {n}', { n: siblings.length + 1 }),
+      note: '',
+      parentId: folderId,
+    });
+  };
+
+  const submitGroupDialog = async () => {
+    const dialog = groupDialog;
+    if (!dialog) return;
+    const name = dialog.name.trim();
+    if (!name) {
+      toast(t('给文件夹起个名字'), 'warn');
+      return;
+    }
+    // 先关弹窗，避免连点两次建出两个文件夹
+    setGroupDialog(null);
+    // 只在正文里出现过、本地没有上传记录的云端图片（旧版转存的图就是这样），
+    // 登记表里还没有条目；先把它们补登记，否则建文件夹时会被当成「不存在的资源」丢掉。
+    const unregistered = dialog.rels
+      .map((rel) => byRel.get(rel))
+      .filter((item): item is MediaItem => Boolean(item?.derived && item.uploaded));
+    if (unregistered.length) {
+      await Promise.all(
+        unregistered.map((item) =>
+          registerCloudAsset(item.rel, item.uploaded as string, item.size || undefined).catch(() => {}),
+        ),
+      );
+    }
+    let id: string | null = null;
+    try {
+      id = dialog.rels.length
+        ? await groupMediaItems(dialog.rels, name, dialog.parentId)
+        : await createFolder(name, dialog.parentId);
+    } catch (err) {
+      console.warn('create media folder failed', err);
+      id = null;
+    }
+    if (!id) {
+      toast(t('新建文件夹失败，请重新扫描素材库后再试'), 'warn');
+      return;
+    }
+    // 备注建好后再写；写失败不影响文件夹本身
+    const note = dialog.note.trim();
+    if (note) {
+      try {
+        await describeMediaGroup(id, note);
+      } catch (err) {
+        console.warn('save media folder note failed', err);
+      }
+    }
+    setSelected(new Set());
+    await reload(false, true);
+    // 把图片装进新文件夹时直接进去看结果；只建空文件夹就留在当前层
+    if (dialog.rels.length) {
+      setFolderId(id);
+      setDetailRel(null);
+      setGroupDetailId(null);
+    }
+    toast(t('已新建文件夹「{name}」', { name }), 'success');
+  };
+
+  /** 批量栏「移入文件夹」：把选中的图片追加到已有文件夹，至少一张图片 */
+  const openAddToGroupDialog = (rels: string[]) => {
+    const images = rels.filter((rel) => byRel.get(rel)?.image);
+    if (!images.length) {
+      toast(t('只有图片才能移入文件夹'), 'warn');
+      return;
+    }
+    if (!catalog.groups.length) {
+      toast(t('还没有文件夹，先选中图片新建一个'), 'info');
+      return;
+    }
+    const own = byRel.get(images[0])?.groupId;
+    const latest = [...catalog.groups].sort((a, b) =>
+      (b.updatedAt || '').localeCompare(a.updatedAt || ''),
+    )[0];
+    setGroupPick({
+      rels: images,
+      groupId:
+        own && groupsById.has(own)
+          ? own
+          : folderId && groupsById.has(folderId)
+            ? folderId
+            : latest?.id || '',
+    });
+  };
+
+  const submitAddToGroup = async () => {
+    const dialog = groupPick;
+    if (!dialog || !dialog.groupId) return;
+    const group = groupsById.get(dialog.groupId);
+    // 先关弹窗，避免连点两次重复提交
+    setGroupPick(null);
+    const unregistered = dialog.rels
+      .map((rel) => byRel.get(rel))
+      .filter((item): item is MediaItem => Boolean(item?.derived && item.uploaded));
+    if (unregistered.length) {
+      await Promise.all(
+        unregistered.map((item) =>
+          registerCloudAsset(item.rel, item.uploaded as string, item.size || undefined).catch(() => {}),
+        ),
+      );
+    }
+    let added = 0;
+    let failed = false;
+    try {
+      added = await addMediaToGroup(dialog.groupId, dialog.rels);
+    } catch (err) {
+      console.warn('add media to group failed', err);
+      failed = true;
+    }
+    if (failed) {
+      toast(t('移入文件夹失败，请重新扫描素材库后再试'), 'warn');
+      return;
+    }
+    if (!added) {
+      toast(t('这些图片已经都在该文件夹里了'), 'info');
+      return;
+    }
+    setSelected(new Set());
+    await reload(false, true);
+    toast(
+      t('已把 {n} 张图片移入「{name}」', { n: added, name: group?.name || t('文件夹') }),
+      'success',
+    );
+  };
+
+  const saveGroupTitle = async () => {
+    if (!groupDetail) return;
+    const value = groupTitleDraft.trim();
+    if (!value) {
+      setGroupTitleDraft(groupDetail.name);
+      return;
+    }
+    if (value === groupDetail.name) return;
+    await renameMediaGroup(groupDetail.id, value);
+    setCatalog((prev) => ({
+      ...prev,
+      groups: prev.groups.map((group) => (group.id === groupDetail.id ? { ...group, name: value } : group)),
+    }));
+  };
+
+  const saveGroupNote = async () => {
+    if (!groupDetail) return;
+    const value = groupNoteDraft.trim();
+    if ((groupDetail.note || '') === value) return;
+    await describeMediaGroup(groupDetail.id, value);
+    setCatalog((prev) => ({
+      ...prev,
+      groups: prev.groups.map((group) =>
+        group.id === groupDetail.id ? { ...group, note: value || undefined } : group,
+      ),
+    }));
+  };
+
+  /** 把文件夹移到另一个文件夹下；null 表示移到根目录 */
+  const moveFolderTo = async (id: string, parentId: string | null) => {
+    const group = groupsById.get(id);
+    if (!group || (group.parentId || '') === (parentId || '')) return;
+    try {
+      await moveMediaGroup(id, parentId);
+    } catch (err) {
+      console.warn('move media folder failed', err);
+      toast(t('移动文件夹失败，请稍后再试'), 'warn');
+      return;
+    }
+    setCatalog((prev) => ({
+      ...prev,
+      groups: prev.groups.map((item) =>
+        item.id === id
+          ? { ...item, parentId: parentId || undefined, updatedAt: new Date().toISOString() }
+          : item,
+      ),
+    }));
+    toast(t('已移动文件夹「{name}」', { name: group.name }), 'success');
+  };
+
+  const commitCaption = async (member: MediaItem) => {
+    const raw = captionDrafts[member.rel] ?? member.groupCaption ?? '';
+    const value = raw.trim().slice(0, 20);
+    if (value === (member.groupCaption || '')) return;
+    await captionMedia(member.rel, value);
+    patchLocal(member.rel, { groupCaption: value || undefined });
+  };
+
+  /** 组内顺序同步到本地：封面永远排第一 */
+  const applyMemberOrder = (rels: string[]) => {
+    setCatalog((prev) => ({
+      ...prev,
+      items: prev.items.map((item) => {
+        const index = rels.indexOf(item.rel);
+        return index >= 0 ? { ...item, groupOrder: index } : item;
+      }),
+    }));
+  };
+
+  /** 这张图所在文件夹的成员，按文件夹内顺序排好 */
+  const folderMembersOf = (item: MediaItem) => (item.groupId ? groupMembersOf(items, item.groupId) : []);
+
+  /** 右键菜单：把这张图设为所在文件夹的封面 */
+  const setFolderCover = async (item: MediaItem) => {
+    const members = folderMembersOf(item);
+    if (!item.groupId || !members.length) return;
+    if (members[0]?.rel === item.rel) return;
+    await coverGroupMedia(item.groupId, item.rel);
+    applyMemberOrder([item.rel, ...members.filter((row) => row.rel !== item.rel).map((row) => row.rel)]);
+    toast(t('已把这张图设为文件夹封面'), 'success');
+  };
+
+  /** 把一张图拖到另一张图的前面或后面，保存文件夹内的新顺序 */
+  const moveFolderMember = async (rel: string, targetRel: string, after: boolean) => {
+    if (!folderId || rel === targetRel) return;
+    const order = groupMembersOf(items, folderId).map((row) => row.rel);
+    const from = order.indexOf(rel);
+    const targetAt = order.indexOf(targetRel);
+    if (from < 0 || targetAt < 0) return;
+    let insertAt = targetAt + (after ? 1 : 0);
+    order.splice(from, 1);
+    // 先移除自己再插入，落点在原位置之后时要往前挪一格
+    if (from < insertAt) insertAt -= 1;
+    if (insertAt === from) return;
+    order.splice(insertAt, 0, rel);
+    await reorderGroupMedia(folderId, order);
+    applyMemberOrder(order);
+    toast(t('已调整文件夹内顺序'), 'info');
+  };
+
+  /**
+   * 拖动排序只用图片右下角的把手启动，按下时阻止冒泡，
+   * 网格的滑选（按住左键连续多选）不会触发，两者互不干扰。
+   */
+  const startMemberDrag = (e: ReactPointerEvent<HTMLButtonElement>, item: MediaItem) => {
+    if (e.button !== 0 || !folderId || item.groupId !== folderId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (groupMembersOf(items, folderId).length < 2) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let active = false;
+    let hint: { rel: string; after: boolean } | null = null;
+
+    /** 指针下面是同一文件夹里的哪张图：落在左半边插到前面，右半边插到后面 */
+    const hintAt = (x: number, y: number): { rel: string; after: boolean } | null => {
+      const card = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest<HTMLElement>(
+        '[data-media-rel]',
+      );
+      const rel = card?.dataset.mediaRel;
+      if (!card || !rel || rel === item.rel) return null;
+      if (byRel.get(rel)?.groupId !== folderId) return null;
+      const rect = card.getBoundingClientRect();
+      return { rel, after: x > rect.left + rect.width / 2 };
+    };
+
+    const onMove = (event: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(event.clientX - startX, event.clientY - startY) < 5) return;
+        active = true;
+        setDragRel(item.rel);
+      }
+      const next = hintAt(event.clientX, event.clientY);
+      if (hint?.rel === next?.rel && hint?.after === next?.after) return;
+      hint = next;
+      setDropHint(next);
+    };
+
+    const onEnd = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      if (active) suppressClickRef.current = Date.now();
+      if (active && hint) void moveFolderMember(item.rel, hint.rel, hint.after);
+      setDragRel(null);
+      setDropHint(null);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
+  const removeMember = async (member: MediaItem) => {
+    await removeMediaFromGroup(member.rel);
+    patchLocal(member.rel, { groupId: undefined, groupOrder: undefined, groupCaption: undefined });
+    toast(t('已把这张图移出文件夹'), 'info');
+    await reload(false, true);
+  };
+
+  const doDissolveGroup = async () => {
+    if (!confirmDissolve) return;
+    await dissolveGroup(confirmDissolve);
+    setConfirmDissolve(null);
+    setGroupDetailId(null);
+    toast(t('文件夹已删除，图片和子文件夹已移到上一级'), 'info');
+    await reload(false, true);
+  };
+
+  const insertGroupIntoCurrent = (members: MediaItem[]) => {
+    const target = useApp.getState().current;
+    if (!target) {
+      toast(t('还没有打开笔记：插入前请先在左侧打开一篇'), 'warn');
+      return;
+    }
+    const markdown = markdownForGroup(members, target.path);
+    if (!markdown) {
+      toast(t('这组图片没有可用的地址'), 'warn');
+      return;
+    }
+    const lead = target.content.trim() ? '\n\n' : '';
+    updateContent(target.id, `${target.content.trimEnd()}${lead}${markdown}\n`);
+    toast(t('已把 {n} 张图插入到《{name}》的末尾', { n: members.length, name: target.title }), 'success', {
+      label: t('打开看看'),
+      run: () => openNote(target.id, target.notebook),
+    });
+  };
+
   const patchLocal = (rel: string, patch: Partial<MediaItem>) => {
     setCatalog((prev) => ({
       ...prev,
@@ -462,13 +1216,116 @@ export function MediaLibrary() {
     }));
   };
 
-  const toggleSelected = (rel: string) => {
+  /** 全选 / 取消全选当前这一层的图片（文件夹按整棵子树算，跨页） */
+  const toggleSelectVisible = () => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const all = selectableRels.length > 0 && selectableRels.every((rel) => next.has(rel));
+      for (const rel of selectableRels) {
+        if (all) next.delete(rel);
+        else next.add(rel);
+      }
+      return next;
+    });
+  };
+
+  /** 勾选单张；按住 Shift 时从上次勾选的位置连选到当前 */
+  const toggleSelected = (rel: string, extend = false) => {
+    if (extend) {
+      const anchor = lastAnchorRef.current;
+      const from = anchor ? selectableRels.indexOf(anchor) : -1;
+      const to = selectableRels.indexOf(rel);
+      if (from !== -1 && to !== -1) {
+        const [start, end] = from <= to ? [from, to] : [to, from];
+        setSelected((prev) => {
+          const next = new Set(prev);
+          for (let i = start; i <= end; i += 1) next.add(selectableRels[i]);
+          return next;
+        });
+        lastAnchorRef.current = rel;
+        return;
+      }
+    }
+    lastAnchorRef.current = rel;
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(rel)) next.delete(rel);
       else next.add(rel);
       return next;
     });
+  };
+
+  /** 找到指针下面的素材卡，返回要处理的素材 rel 列表（图组按整组算） */
+  const relsAtPoint = (x: number, y: number): string[] => {
+    const element = document.elementFromPoint(x, y) as HTMLElement | null;
+    const card = element?.closest<HTMLElement>('[data-media-rel], [data-media-group]');
+    if (!card) return [];
+    const rel = card.dataset.mediaRel;
+    if (rel) return [rel];
+    const groupId = card.dataset.mediaGroup;
+    return groupId ? folderStats.get(groupId)?.rels || [] : [];
+  };
+
+  /**
+   * 按住左键滑动刷选：从按下那张图（或整个图组）当前的状态开始，
+   * 划过的卡片统一选中或取消；没超过 6px 就当作普通单击，照常打开详情。
+   */
+  const startPaint = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || e.pointerType !== 'mouse' || paintRef.current) return;
+    const startRels = relsAtPoint(e.clientX, e.clientY);
+    if (!startRels.length) return;
+    const paint = {
+      action: (startRels.every((rel) => selected.has(rel)) ? 'remove' : 'add') as 'add' | 'remove',
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      startRels,
+      visited: new Set<string>(),
+    };
+    paintRef.current = paint;
+
+    const apply = (rels: string[]) => {
+      const fresh = rels.filter((rel) => !paint.visited.has(rel));
+      if (!fresh.length) return;
+      for (const rel of fresh) paint.visited.add(rel);
+      setSelected((prev) => {
+        const next = new Set(prev);
+        for (const rel of fresh) {
+          if (paint.action === 'add') next.add(rel);
+          else next.delete(rel);
+        }
+        return next;
+      });
+    };
+
+    const onMove = (event: PointerEvent) => {
+      if (!paint.moved) {
+        if (Math.hypot(event.clientX - paint.startX, event.clientY - paint.startY) < 6) return;
+        paint.moved = true;
+        apply(paint.startRels);
+      }
+      apply(relsAtPoint(event.clientX, event.clientY));
+    };
+    const onEnd = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      paintRef.current = null;
+      // 刷选结束后紧跟着的 click 不该再打开详情
+      if (paint.moved) suppressClickRef.current = Date.now();
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
+  const suppressPaintClick = (e: ReactMouseEvent) => {
+    if (Date.now() - suppressClickRef.current < 500) {
+      // 只吞掉刷选后紧跟的这一下，不影响后面的正常点击
+      suppressClickRef.current = 0;
+      e.preventDefault();
+      e.stopPropagation();
+    }
   };
 
   const openNote = (noteId: string, notebook: string) => {
@@ -819,6 +1676,20 @@ export function MediaLibrary() {
     [detail, notes],
   );
 
+  // 整组引用：把每张成员图的引用按笔记合并，点一下就能跳到对应笔记
+  const groupReferences = useMemo(() => {
+    if (!groupDetail) return [];
+    const merged = new Map<string, { note: { id: string; title: string; notebook: string }; count: number }>();
+    for (const member of groupDetailMembers) {
+      for (const row of findAssetReferences(member.abs, member.uploaded)) {
+        const prev = merged.get(row.note.id);
+        if (prev) prev.count += row.count;
+        else merged.set(row.note.id, { note: row.note, count: row.count });
+      }
+    }
+    return [...merged.values()].sort((a, b) => b.count - a.count).slice(0, 8);
+  }, [groupDetail, groupDetailMembers, notes]);
+
   // 右键菜单里「跳转到引用笔记」用完整列表，不像详情里那样只取前 8 条
   const ctxReferences = useMemo(
     () => (ctxMenu ? findAssetReferences(ctxMenu.item.abs, ctxMenu.item.uploaded) : []),
@@ -840,6 +1711,16 @@ export function MediaLibrary() {
     { key: 'file', label: t('文件') },
   ];
 
+  /** 筛选菜单里启用了几个条件；搜索词和排序不算，避免徽标长期亮着 */
+  const activeFilterCount =
+    (filters.kind !== 'all' ? 1 : 0) +
+    (filters.status !== 'all' ? 1 : 0) +
+    (filters.categoryId ? 1 : 0) +
+    (filters.tag ? 1 : 0);
+  const kindLabelOf = (kind: MediaKind) => kindItems.find((item) => item.key === kind)?.label || '';
+  const statusLabelOf = (status: MediaStatus) =>
+    statusItems.find((item) => item.key === status)?.label || '';
+
   /** 卡片右键菜单：把最常用的动作集中在一处，不用先开详情 */
   const ctxMenuItems = ((): (MenuEntry | 'sep')[] => {
     if (!ctxMenu) return [];
@@ -859,6 +1740,28 @@ export function MediaLibrary() {
       icon: <Star size={14} />,
       onClick: () => void toggleFavorite(item),
     });
+    if (item.groupId) {
+      const group = groupsById.get(item.groupId);
+      const members = groupMembersOf(items, item.groupId);
+      const index = members.findIndex((row) => row.rel === item.rel);
+      rows.push({
+        label: t('查看文件夹「{name}」', { name: group?.name || t('文件夹') }),
+        icon: <Layers size={14} />,
+        onClick: () => setGroupDetailId(item.groupId || null),
+      });
+      if (index > 0) {
+        rows.push({
+          label: t('设为文件夹封面'),
+          icon: <Star size={14} />,
+          onClick: () => void setFolderCover(item),
+        });
+      }
+      rows.push({
+        label: t('移出文件夹'),
+        icon: <X size={14} />,
+        onClick: () => void removeMember(item),
+      });
+    }
     rows.push({
       label: ctxReferences.length
         ? t('跳转到引用笔记（{n}）', { n: ctxReferences.length })
@@ -903,6 +1806,127 @@ export function MediaLibrary() {
     return rows;
   })();
 
+  /** 单张素材卡片；按组和平铺两种模式共用 */
+  const renderItemCard = (item: MediaItem) => {
+    const distance = similar?.distances.get(item.rel);
+    const isSelected = selected.has(item.rel);
+    // 只有当前文件夹里直接存放的图片能拖动排序；根目录、平铺和筛选结果里不显示把手
+    const canReorder = folderView && Boolean(folderId) && item.groupId === folderId;
+    const dropBefore = dropHint?.rel === item.rel && !dropHint.after;
+    const dropAfter = dropHint?.rel === item.rel && dropHint.after;
+    return (
+      <article
+        key={item.rel}
+        data-media-rel={item.rel}
+        className={cn(
+          'media-card',
+          isSelected && 'selected',
+          item.favorite && 'favorite',
+          dragRel === item.rel && 'dragging',
+          dropBefore && 'drop-before',
+          dropAfter && 'drop-after',
+        )}
+        onClick={() => setDetailRel(item.rel)}
+        onDoubleClick={() => item.image && setLightbox(item)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setCtxMenu({ item, x: e.clientX, y: e.clientY });
+        }}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') setDetailRel(item.rel);
+        }}
+        title={item.title || item.name}
+      >
+        <div className="media-card-thumb">
+          <MediaImage item={item} className="media-card-img" />
+          <button
+            className={cn('media-check', isSelected && 'on')}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleSelected(item.rel, e.shiftKey);
+            }}
+            aria-pressed={isSelected}
+            title={isSelected ? t('取消选择') : t('选择（按住 Shift 可连选一段）')}
+          >
+            {isSelected && <Check size={12} />}
+          </button>
+          <div className="media-card-badges">
+            {/* 只有「仓库 + 云端都有」才用云图标；已移出 Git 的素材左下角已有标注，不重复 */}
+            {item.uploaded && item.local && (
+              <span className="media-badge cloud" title={t('已上传七牛云，本机也有副本')}>
+                <Cloud size={11} />
+              </span>
+            )}
+            {item.ocr && (
+              <span className="media-badge ocr" title={t('已识别图片文字')}>
+                <ScanText size={11} />
+              </span>
+            )}
+            {item.favorite && (
+              <span className="media-badge star" title={t('已收藏')}>
+                <Star size={11} />
+              </span>
+            )}
+          </div>
+          {!item.local && (
+            <span
+              className="media-remote"
+              title={
+                item.cached
+                  ? t('已移出 Git，本机缓存里还有一份原图，离线也能看')
+                  : t('只在七牛云，本机仓库和缓存都没有副本')
+              }
+            >
+              {item.cached ? t('本机缓存') : t('仅云端')}
+            </span>
+          )}
+          {distance !== undefined && (
+            <span className={cn('media-distance', distance <= 6 && 'close')}>
+              {distance === 0 ? t('几乎相同') : t('距离 {n}', { n: distance })}
+            </span>
+          )}
+          {canReorder && (
+            <button
+              type="button"
+              className="media-drag-handle"
+              onPointerDown={(e) => startMemberDrag(e, item)}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              title={t('拖动调整文件夹内顺序')}
+              aria-label={t('拖动调整文件夹内顺序')}
+            >
+              <GripVertical size={13} />
+            </button>
+          )}
+        </div>
+        <div className="media-card-body">
+          <div className="media-card-name">{item.title || item.name}</div>
+          <div className="media-card-meta">
+            <span>{formatAssetSize(item.size)}</span>
+            {item.image && item.refs > 0 && <span>· {t('{n} 处引用', { n: item.refs })}</span>}
+            {!item.image && <span>· {item.ext.toUpperCase()}</span>}
+            {item.tags.length > 0 && <span>· {item.tags.length} {t('个标签')}</span>}
+          </div>
+          {/* 分类 / 标签行始终占位：有分类和没分类的卡片高度一致，网格不会参差 */}
+          <div className="media-card-tags">
+            {item.categoryId && (
+              <span className="media-chip-cat">{categoryLabel(catalog.categories, item.categoryId)}</span>
+            )}
+            {item.tags.slice(0, 2).map((tag) => (
+              <span key={tag} className="media-chip-tag-small">
+                {tag}
+              </span>
+            ))}
+          </div>
+        </div>
+      </article>
+    );
+  };
+
   return (
     <section
       className={cn('media-library', dragOver && 'drag-over')}
@@ -937,6 +1961,9 @@ export function MediaLibrary() {
               files: stats.files,
               size: formatAssetSize(stats.size),
             })}
+            {catalog.groups.length > 0 && (
+              <span className="media-sub-group"> · {t('{n} 个文件夹', { n: catalog.groups.length })}</span>
+            )}
             {stats.ocr > 0 && (
               <span className="media-sub-ocr"> · {t('{n} 张已识别文字', { n: stats.ocr })}</span>
             )}
@@ -978,48 +2005,162 @@ export function MediaLibrary() {
           )}
         </label>
 
-        <div className="media-select">
-          <FolderTree size={14} />
-          <select
-            className="input select"
-            value={filters.categoryId || ''}
-            onChange={(e) => patchFilters({ categoryId: e.target.value || null })}
-            aria-label={t('按分类筛选')}
+        <div className="media-filter-wrap" ref={filterWrapRef}>
+          <button
+            type="button"
+            className={cn(
+              'media-btn',
+              'media-filter-btn',
+              filterOpen && 'open',
+              activeFilterCount > 0 && 'on',
+            )}
+            onClick={() => setFilterOpen((open) => !open)}
+            aria-expanded={filterOpen}
+            aria-haspopup="dialog"
+            title={t('按类型、来源、分类和标签筛选')}
           >
-            <option value="">{t('全部分类')}</option>
-            <option value="none">{t('未分类')}</option>
-            {options.map((option) => (
-              <option key={option.id} value={option.id}>
-                {'　'.repeat(option.depth) + option.name}
-              </option>
-            ))}
-          </select>
+            <SlidersHorizontal size={15} />
+            {t('筛选')}
+            {activeFilterCount > 0 && <span className="media-filter-count">{activeFilterCount}</span>}
+            <ChevronDown size={12} className={cn('media-filter-caret', filterOpen && 'open')} />
+          </button>
+
+          {filterOpen && (
+            <div className="media-filter-pop" role="dialog" aria-label={t('筛选')}>
+              <div className="media-filter-head">
+                <strong>{t('筛选')}</strong>
+                <button
+                  type="button"
+                  className="media-filter-reset"
+                  onClick={resetStructuredFilters}
+                  disabled={activeFilterCount === 0}
+                  title={t('清除筛选')}
+                >
+                  <RotateCcw size={12} /> {t('清除筛选')}
+                </button>
+              </div>
+
+              <div className="media-filter-section">
+                <span className="media-filter-label">{t('类型')}</span>
+                <div className="media-filter-options">
+                  {kindItems.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={cn('media-chip', filters.kind === item.key && 'on')}
+                      onClick={() => patchFilters({ kind: item.key })}
+                      aria-pressed={filters.kind === item.key}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="media-filter-section">
+                <span className="media-filter-label">{t('状态')}</span>
+                <div className="media-filter-options">
+                  {statusItems.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={cn('media-chip', filters.status === item.key && 'on')}
+                      onClick={() => patchFilters({ status: item.key })}
+                      aria-pressed={filters.status === item.key}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="media-filter-section">
+                <span className="media-filter-label">{t('分类')}</span>
+                <select
+                  className="input select media-filter-select"
+                  value={filters.categoryId || ''}
+                  onChange={(e) => patchFilters({ categoryId: e.target.value || null })}
+                  aria-label={t('按分类筛选')}
+                >
+                  <option value="">{t('全部分类')}</option>
+                  <option value="none">{t('未分类')}</option>
+                  {options.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {'　'.repeat(option.depth) + option.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {tags.length > 0 && (
+                <div className="media-filter-section">
+                  <span className="media-filter-label">{t('标签')}</span>
+                  <div className="media-filter-tags">
+                    {tags.map(({ tag, count }) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        className={cn('media-chip media-chip-tag', filters.tag === tag && 'on')}
+                        onClick={() => patchFilters({ tag: filters.tag === tag ? null : tag })}
+                        title={t('只看带「{tag}」标签的素材', { tag })}
+                        aria-pressed={filters.tag === tag}
+                      >
+                        <Tags size={11} />
+                        {tag}
+                        <span className="media-chip-count">{count}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="media-filter-foot">
+                <button
+                  type="button"
+                  className="btn btn-primary media-filter-done"
+                  onClick={() => setFilterOpen(false)}
+                >
+                  {t('完成')}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="media-kinds" role="group" aria-label={t('素材类型')}>
-          {kindItems.map((item) => (
-            <button
-              key={item.key}
-              className={cn(filters.kind === item.key && 'on')}
-              onClick={() => patchFilters({ kind: item.key })}
+        {/* 文件夹内按手动顺序排列（第一张是封面），拖动就能调整，所以不显示排序下拉 */}
+        {!(folderView && folderId) && (
+          <div className="media-select media-sort">
+            <select
+              className="input select"
+              value={filters.sort}
+              onChange={(e) => patchFilters({ sort: e.target.value as MediaSort })}
+              aria-label={t('排序方式')}
             >
-              {item.label}
-            </button>
-          ))}
-        </div>
+              <option value="new">{t('最近加入')}</option>
+              <option value="name">{t('按名称')}</option>
+              <option value="size">{t('按大小')}</option>
+              <option value="refs">{t('按引用数')}</option>
+            </select>
+          </div>
+        )}
 
-        <div className="media-select media-sort">
-          <select
-            className="input select"
-            value={filters.sort}
-            onChange={(e) => patchFilters({ sort: e.target.value as MediaSort })}
-            aria-label={t('排序方式')}
+        <div className="media-group-toggle" role="group" aria-label={t('展示方式')}>
+          <button
+            className={cn(groupMode === 'group' && 'on')}
+            onClick={() => changeGroupMode('group')}
+            aria-pressed={groupMode === 'group'}
+            title={t('按文件夹浏览，文件夹可以多层嵌套')}
           >
-            <option value="new">{t('最近加入')}</option>
-            <option value="name">{t('按名称')}</option>
-            <option value="size">{t('按大小')}</option>
-            <option value="refs">{t('按引用数')}</option>
-          </select>
+            <Folder size={14} /> {t('文件夹')}
+          </button>
+          <button
+            className={cn(groupMode === 'flat' && 'on')}
+            onClick={() => changeGroupMode('flat')}
+            aria-pressed={groupMode === 'flat'}
+            title={t('每张图片单独显示')}
+          >
+            <Images size={14} /> {t('平铺')}
+          </button>
         </div>
 
         <div className="media-grid-toggle" role="group" aria-label={t('缩略图大小')}>
@@ -1040,32 +2181,87 @@ export function MediaLibrary() {
             <Grid3x3 size={15} />
           </button>
         </div>
+
+        {groupMode === 'group' && !hasActiveFilter && (
+          <button
+            type="button"
+            className="media-btn"
+            onClick={openNewFolderDialog}
+            title={t('在当前所在的这一层新建一个空文件夹')}
+          >
+            <FolderPlus size={15} /> {t('新建文件夹')}
+          </button>
+        )}
+
+        <button
+          type="button"
+          className={cn('media-btn', 'media-select-all', allVisibleSelected && 'on')}
+          onClick={toggleSelectVisible}
+          disabled={!selectableRels.length}
+          title={
+            allVisibleSelected
+              ? t('取消全选当前这一层')
+              : t('全选当前这一层（{n} 张图片）；也可以按住鼠标左键在缩略图上滑动连续选择', {
+                  n: selectableRels.length,
+                })
+          }
+        >
+          <CheckSquare size={15} />
+          {allVisibleSelected ? t('取消全选') : t('全选')}
+        </button>
       </div>
 
-      <div className="media-chips">
-        {statusItems.map((item) => (
-          <button
-            key={item.key}
-            className={cn('media-chip', filters.status === item.key && 'on')}
-            onClick={() => patchFilters({ status: item.key })}
-          >
-            {item.label}
-          </button>
-        ))}
-        {tags.length > 0 && <span className="media-chip-sep" />}
-        {shownTags.map(({ tag, count }) => (
-          <button
-            key={tag}
-            className={cn('media-chip media-chip-tag', filters.tag === tag && 'on')}
-            onClick={() => patchFilters({ tag: filters.tag === tag ? null : tag })}
-            title={t('只看带「{tag}」标签的素材', { tag })}
-          >
-            <Tags size={11} />
-            {tag}
-            <span className="media-chip-count">{count}</span>
-          </button>
-        ))}
-      </div>
+      {activeFilterCount > 0 && (
+        <div className="media-chips">
+          {filters.kind !== 'all' && (
+            <button
+              type="button"
+              className="media-chip on media-chip-remove"
+              onClick={() => patchFilters({ kind: 'all' })}
+              title={t('取消这个筛选')}
+            >
+              {kindLabelOf(filters.kind)}
+              <X size={11} />
+            </button>
+          )}
+          {filters.status !== 'all' && (
+            <button
+              type="button"
+              className="media-chip on media-chip-remove"
+              onClick={() => patchFilters({ status: 'all' })}
+              title={t('取消这个筛选')}
+            >
+              {statusLabelOf(filters.status)}
+              <X size={11} />
+            </button>
+          )}
+          {filters.categoryId && (
+            <button
+              type="button"
+              className="media-chip on media-chip-remove"
+              onClick={() => patchFilters({ categoryId: null })}
+              title={t('取消这个筛选')}
+            >
+              {filters.categoryId === 'none'
+                ? t('未分类')
+                : categoryLabel(catalog.categories, filters.categoryId)}
+              <X size={11} />
+            </button>
+          )}
+          {filters.tag && (
+            <button
+              type="button"
+              className="media-chip on media-chip-tag media-chip-remove"
+              onClick={() => patchFilters({ tag: null })}
+              title={t('取消这个筛选')}
+            >
+              <Tags size={11} />
+              {filters.tag}
+              <X size={11} />
+            </button>
+          )}
+        </div>
+      )}
 
       {similar && (
         <div className="media-similar-bar">
@@ -1106,123 +2302,212 @@ export function MediaLibrary() {
             <Loader2 size={22} className="spin" />
             <span>{t('正在整理素材…')}</span>
           </div>
-        ) : visible.length === 0 ? (
-          <div className="media-empty">
-            <span className="media-empty-icon">
-              <Images size={30} strokeWidth={1.4} />
-            </span>
-            <div className="media-empty-title">
-              {items.length ? t('没有符合条件的素材') : t('素材库还是空的')}
-            </div>
-            <div className="media-empty-desc">
-              {items.length
-                ? t('换个关键词，或清空筛选条件再看看。')
-                : t('笔记里插入的图片会自动出现在这里；也可以上传图片和文件统一管理。')}
-            </div>
-            {!items.length && (
-              <button className="btn btn-primary" onClick={pickUpload}>
-                <CloudUpload size={14} /> {t('上传素材')}
-              </button>
-            )}
-          </div>
         ) : (
-          <div className={cn('media-grid', gridSize === 'small' && 'compact')}>
-            {pageItems.map((item) => {
-              const distance = similar?.distances.get(item.rel);
-              const isSelected = selected.has(item.rel);
-              return (
-                <article
-                  key={item.rel}
-                  className={cn('media-card', isSelected && 'selected', item.favorite && 'favorite')}
-                  onClick={() => setDetailRel(item.rel)}
-                  onDoubleClick={() => item.image && setLightbox(item)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setCtxMenu({ item, x: e.clientX, y: e.clientY });
-                  }}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') setDetailRel(item.rel);
-                  }}
-                  title={item.title || item.name}
+          <>
+            {folderView && (
+              <div className="media-folder-bar" onClick={(e) => e.stopPropagation()}>
+                <button
+                  className="media-folder-up"
+                  onClick={() =>
+                    enterFolder(
+                      folderPath.length > 1 ? folderPath[folderPath.length - 2].id : null,
+                    )
+                  }
+                  disabled={!folderId}
+                  title={t('返回上一级')}
+                  aria-label={t('返回上一级')}
                 >
-                  <div className="media-card-thumb">
-                    <MediaImage item={item} className="media-card-img" />
-                    <button
-                      className={cn('media-check', isSelected && 'on')}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleSelected(item.rel);
-                      }}
-                      aria-pressed={isSelected}
-                      title={isSelected ? t('取消选择') : t('选择')}
-                    >
-                      {isSelected && <Check size={12} />}
-                    </button>
-                    <div className="media-card-badges">
-                      {/* 只有「仓库 + 云端都有」才用云图标；已移出 Git 的素材左下角已有标注，不重复 */}
-                      {item.uploaded && item.local && (
-                        <span className="media-badge cloud" title={t('已上传七牛云，本机也有副本')}>
-                          <Cloud size={11} />
-                        </span>
-                      )}
-                      {item.ocr && (
-                        <span className="media-badge ocr" title={t('已识别图片文字')}>
-                          <ScanText size={11} />
-                        </span>
-                      )}
-                      {item.favorite && (
-                        <span className="media-badge star" title={t('已收藏')}>
-                          <Star size={11} />
-                        </span>
-                      )}
-                    </div>
-                    {!item.local && (
-                      <span
-                        className="media-remote"
-                        title={
-                          item.cached
-                            ? t('已移出 Git，本机缓存里还有一份原图，离线也能看')
-                            : t('只在七牛云，本机仓库和缓存都没有副本')
-                        }
+                  <ChevronLeft size={15} />
+                </button>
+                <div className="media-folder-crumbs">
+                  <button
+                    className={cn(!folderId && 'current')}
+                    onClick={() => enterFolder(null)}
+                    title={t('素材库根目录')}
+                  >
+                    <Folder size={13} /> {t('素材库')}
+                  </button>
+                  {folderPath.map((folder, index) => (
+                    <span key={folder.id} className="media-folder-crumb">
+                      <ChevronRight size={12} />
+                      <button
+                        className={cn(index === folderPath.length - 1 && 'current')}
+                        onClick={() => enterFolder(folder.id)}
+                        title={folder.name}
                       >
-                        {item.cached ? t('本机缓存') : t('仅云端')}
-                      </span>
+                        {folder.name}
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                {currentStats && (
+                  <span className="media-folder-sum">
+                    {t('{images} 张图片 · {folders} 个子文件夹', {
+                      images: currentStats.images,
+                      folders: currentStats.folders,
+                    })}
+                  </span>
+                )}
+                {folderId && (currentStats?.direct || 0) > 1 && (
+                  <span
+                    className="media-folder-order-hint"
+                    title={t('拖动图片右下角的把手可以调整顺序')}
+                  >
+                    <GripVertical size={11} /> {t('拖动排序')}
+                  </span>
+                )}
+                {folderId && (
+                  <button
+                    type="button"
+                    className="media-folder-manage"
+                    onClick={() => setGroupDetailId(folderId)}
+                    title={t('编辑文件夹名称、备注和位置')}
+                  >
+                    <Pencil size={12} /> {t('文件夹设置')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {units.length === 0 ? (() => {
+              // 素材库里有东西，只是当前筛选没有结果：不能说「这个文件夹还是空的」
+              const filtering = items.length > 0 && hasActiveFilter;
+              return (
+                <div className="media-empty">
+                  <span className="media-empty-icon">
+                    {filtering ? (
+                      <Search size={30} strokeWidth={1.4} />
+                    ) : folderId ? (
+                      <Folder size={30} strokeWidth={1.4} />
+                    ) : (
+                      <Images size={30} strokeWidth={1.4} />
                     )}
-                    {distance !== undefined && (
-                      <span className={cn('media-distance', distance <= 6 && 'close')}>
-                        {distance === 0 ? t('几乎相同') : t('距离 {n}', { n: distance })}
-                      </span>
-                    )}
+                  </span>
+                  <div className="media-empty-title">
+                    {filtering
+                      ? t('没有符合条件的素材')
+                      : folderId
+                        ? t('这个文件夹还是空的')
+                        : t('素材库还是空的')}
                   </div>
-                  <div className="media-card-body">
-                    <div className="media-card-name">{item.title || item.name}</div>
-                    <div className="media-card-meta">
-                      <span>{formatAssetSize(item.size)}</span>
-                      {item.image && item.refs > 0 && <span>· {t('{n} 处引用', { n: item.refs })}</span>}
-                      {!item.image && <span>· {item.ext.toUpperCase()}</span>}
-                      {item.tags.length > 0 && <span>· {item.tags.length} {t('个标签')}</span>}
-                    </div>
-                    {(item.categoryId || item.tags.length > 0) && (
-                      <div className="media-card-tags">
-                        {item.categoryId && (
-                          <span className="media-chip-cat">
-                            {categoryLabel(catalog.categories, item.categoryId)}
+                  <div className="media-empty-desc">
+                    {filtering
+                      ? t('换个关键词，或清空筛选条件再看看。')
+                      : folderId
+                        ? t('可以选中图片后点「新建文件夹」，或在这里再建一个子文件夹。')
+                        : t('笔记里插入的图片会自动出现在这里；也可以上传图片和文件统一管理。')}
+                  </div>
+                  {filtering ? (
+                    <button className="btn btn-primary" onClick={clearFilters}>
+                      <X size={14} /> {t('清空筛选条件')}
+                    </button>
+                  ) : folderId ? (
+                    <button className="btn btn-primary" onClick={openNewFolderDialog}>
+                      <FolderPlus size={14} /> {t('新建子文件夹')}
+                    </button>
+                  ) : !items.length ? (
+                    <button className="btn btn-primary" onClick={pickUpload}>
+                      <CloudUpload size={14} /> {t('上传素材')}
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })() : (
+              <div
+                className={cn('media-grid', gridSize === 'small' && 'compact')}
+                onPointerDown={startPaint}
+                onClickCapture={suppressPaintClick}
+                onDoubleClickCapture={suppressPaintClick}
+              >
+                {pageUnits.map((unit) => {
+                  if (unit.kind === 'item') return renderItemCard(unit.item);
+                  const group = unit.group;
+                  const info = folderStats.get(group.id);
+                  const preview = info?.preview || [];
+                  const allSelected =
+                    Boolean(info?.rels.length) && (info?.rels || []).every((rel) => selected.has(rel));
+                  return (
+                    <article
+                      key={unit.key}
+                      data-media-group={group.id}
+                      className="media-group-card media-folder-card"
+                      onClick={() => enterFolder(group.id)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') enterFolder(group.id);
+                      }}
+                      title={group.note ? `${group.name}\n${group.note}` : group.name}
+                    >
+                      <div className="media-group-stack">
+                        {preview.length ? (
+                          preview.map((member, index) => (
+                            <span
+                              key={member.rel}
+                              className="media-group-layer"
+                              style={{ zIndex: 3 - index }}
+                            >
+                              <MediaImage item={member} className="media-card-img" />
+                            </span>
+                          ))
+                        ) : (
+                          <span className="media-folder-blank" aria-hidden="true">
+                            <Folder size={30} strokeWidth={1.3} />
                           </span>
                         )}
-                        {item.tags.slice(0, 2).map((tag) => (
-                          <span key={tag} className="media-chip-tag-small">
-                            {tag}
-                          </span>
-                        ))}
+                        <span className="media-group-count">
+                          <Layers size={11} /> {info?.images || 0}
+                        </span>
+                        <button
+                          className={cn('media-check', allSelected && 'on')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleGroupSelected(info?.rels || []);
+                          }}
+                          aria-pressed={allSelected}
+                          title={allSelected ? t('取消选择整个文件夹') : t('选择整个文件夹')}
+                        >
+                          {allSelected && <Check size={12} />}
+                        </button>
+                        <button
+                          className="media-group-expand"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setGroupDetailId(group.id);
+                          }}
+                          title={t('管理文件夹')}
+                        >
+                          <Pencil size={12} />
+                        </button>
                       </div>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
+                      <div className="media-group-body">
+                        <div className="media-group-name">
+                          <Folder size={13} className="media-folder-icon" />
+                          <span>{group.name}</span>
+                          {group.note && (
+                            <StickyNote
+                              size={11}
+                              className="media-folder-note-dot"
+                              aria-label={t('有备注')}
+                            />
+                          )}
+                        </div>
+                        <div className="media-group-meta">
+                          {info && info.folders > 0
+                            ? t('{images} 张图片 · {folders} 个子文件夹', {
+                                images: info.images,
+                                folders: info.folders,
+                              })
+                            : t('{n} 张图片', { n: info?.images || 0 })}
+                        </div>
+                        {group.note && <div className="media-group-note">{group.note}</div>}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
 
         {!loading && pageCount > 1 && (
@@ -1231,7 +2516,7 @@ export function MediaLibrary() {
               {t('第 {page} / {total} 页 · 共 {n} 项', {
                 page: safePage,
                 total: pageCount,
-                n: visible.length,
+                n: units.length,
               })}
             </span>
             <div className="media-pager-btns">
@@ -1276,8 +2561,13 @@ export function MediaLibrary() {
         <div className="media-batch">
           <div className="media-batch-head">
             <span>{t('已选 {n} 项', { n: selected.size })}</span>
-            <button className="media-batch-clear" onClick={() => setSelected(new Set())} title={t('取消选择')}>
-              <X size={13} />
+            <button
+              type="button"
+              className="media-batch-clear"
+              onClick={() => setSelected(new Set())}
+              title={t('取消全部选择（Esc）')}
+            >
+              <X size={13} /> {t('取消选择')}
             </button>
           </div>
           <div className="media-batch-actions">
@@ -1304,6 +2594,30 @@ export function MediaLibrary() {
             <button className="media-btn" onClick={() => setBatchTagOpen((open) => !open)}>
               <Tags size={14} /> {t('加标签')}
             </button>
+            {selectedItems.some((item) => item.image) && (
+              <button
+                className="media-btn"
+                onClick={() => openGroupDialog(selectedItems.map((item) => item.rel))}
+                disabled={Boolean(busy)}
+                title={t('把选中的图片放进一个新文件夹，方便一起查看和插入笔记')}
+              >
+                <FolderPlus size={14} /> {t('新建文件夹')}
+              </button>
+            )}
+            {selectedItems.some((item) => item.image) && (
+              <button
+                className="media-btn"
+                onClick={() => openAddToGroupDialog(selectedItems.map((item) => item.rel))}
+                disabled={Boolean(busy) || !catalog.groups.length}
+                title={
+                  catalog.groups.length
+                    ? t('把选中的图片移入已有文件夹，不用重新建')
+                    : t('还没有文件夹，先选中图片新建一个')
+                }
+              >
+                <FolderTree size={14} /> {t('移入文件夹')}
+              </button>
+            )}
             {selectedHasFresh && (
               <button
                 className="media-btn"
@@ -1361,7 +2675,161 @@ export function MediaLibrary() {
         </div>
       )}
 
-      {detail && (
+      {groupDetail && (
+        <aside ref={groupDetailRef} className="media-detail media-group-detail" aria-label={t('文件夹详情')}>
+          <div className="media-detail-head">
+            <div className="media-detail-title">
+              <span>{t('文件夹详情')}</span>
+              <strong>{groupDetail.name}</strong>
+            </div>
+            <div className="media-detail-head-actions">
+              <button className="media-icon-btn" onClick={() => setGroupDetailId(null)} title={t('关闭')}>
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+
+          <div className="media-detail-scroll">
+            {groupDetailMembers[0] ? (
+              <button
+                className="media-preview"
+                onClick={() => groupDetailMembers[0].image && setLightbox(groupDetailMembers[0])}
+                disabled={!groupDetailMembers[0].image}
+                title={t('查看封面大图')}
+              >
+                <MediaImage item={groupDetailMembers[0]} className="media-preview-img" full />
+                <span className="media-preview-hint">{t('封面 · 第 1 张')}</span>
+              </button>
+            ) : (
+              <div className="media-preview">
+                <span className="media-noimg">
+                  <Images size={26} strokeWidth={1.5} />
+                </span>
+              </div>
+            )}
+
+            <div className="media-meta-grid">
+              <div>
+                <span>{t('图片')}</span>
+                <strong>{t('{n} 张', { n: groupDetailMembers.length })}</strong>
+              </div>
+              <div>
+                <span>{t('子文件夹')}</span>
+                <strong>{t('{n} 个', { n: (folderChildren.get(groupDetail.id) || []).length })}</strong>
+              </div>
+              <div>
+                <span>{t('总大小')}</span>
+                <strong>{formatAssetSize(groupDetailMembers.reduce((sum, member) => sum + member.size, 0))}</strong>
+              </div>
+              <div>
+                <span>{t('引用')}</span>
+                <strong>{t('{n} 处', { n: groupDetailMembers.reduce((sum, member) => sum + member.refs, 0) })}</strong>
+              </div>
+            </div>
+
+            <label className="media-field">
+              <span>{t('文件夹名称')}</span>
+              <input
+                className="input"
+                value={groupTitleDraft}
+                maxLength={60}
+                placeholder={t('例如：新款耳机实拍')}
+                onChange={(e) => setGroupTitleDraft(e.target.value)}
+                onBlur={() => void saveGroupTitle()}
+              />
+            </label>
+
+            <label className="media-field">
+              <span>{t('所在文件夹')}</span>
+              <select
+                className="input select"
+                value={groupDetail.parentId || ''}
+                onChange={(e) => void moveFolderTo(groupDetail.id, e.target.value || null)}
+                title={t('把文件夹移到另一个文件夹下；列表里不会出现它自己和子文件夹')}
+              >
+                <option value="">{t('根目录')}</option>
+                {moveTargetRows.map(({ group, depth }) => (
+                  <option key={group.id} value={group.id}>
+                    {'　'.repeat(depth) + group.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="media-field">
+              <span>{t('文件夹备注')}</span>
+              <textarea
+                className="input media-note"
+                rows={4}
+                maxLength={2000}
+                value={groupNoteDraft}
+                placeholder={t('这个文件夹放什么、用在哪、主图选哪张…会跟着仓库同步，也能搜到')}
+                onChange={(e) => setGroupNoteDraft(e.target.value)}
+                onBlur={() => void saveGroupNote()}
+              />
+              <em className="media-field-count">
+                {groupNoteDraft.length}/2000
+              </em>
+            </label>
+
+            <div className="media-detail-actions">
+              <button
+                className="media-act"
+                onClick={() => insertGroupIntoCurrent(groupDetailMembers)}
+                title={
+                  current
+                    ? t('把整组图片按顺序插入到《{name}》的正文末尾', { name: current.title })
+                    : t('还没有打开笔记：先在左侧打开一篇，再插入')
+                }
+              >
+                <FileInput size={14} /> {t('插入整组')}
+              </button>
+              <button
+                className="media-act"
+                onClick={() => groupDetailMembers[0] && setLightbox(groupDetailMembers[0])}
+                disabled={!groupDetailMembers[0]?.image}
+              >
+                <ImageIcon size={14} /> {t('查看封面')}
+              </button>
+            </div>
+
+            {groupDetailMembers.length > 1 && (
+              <div className="media-group-dialog-hint">
+                {t('在文件夹里拖动图片右下角的把手调整顺序；右键可设为封面。')}
+              </div>
+            )}
+
+            {groupReferences.length > 0 && (
+              <div className="media-refs">
+                <div className="media-refs-title">
+                  {t('整组被这些笔记引用')}
+                  <span>{groupReferences.reduce((sum, row) => sum + row.count, 0)}</span>
+                </div>
+                {groupReferences.map(({ note, count }) => (
+                  <button key={note.id} className="media-ref" onClick={() => openNote(note.id, note.notebook)}>
+                    <FileText size={13} />
+                    <span>{note.title}</span>
+                    <em>×{count}</em>
+                    <ChevronRight size={13} />
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="media-danger">
+              <button className="media-danger-btn" onClick={() => setConfirmDissolve(groupDetail.id)}>
+                <X size={14} /> {t('删除文件夹')}
+              </button>
+            </div>
+
+            <div className="media-path" title={groupDetail.id}>
+              {t('删除后，里面的图片和子文件夹会移到上一级；图片本身和笔记里的链接都还在。')}
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {!groupDetail && detail && (
         <aside className="media-detail" aria-label={t('素材详情')}>
           <div className="media-detail-head">
             <div className="media-detail-title">
@@ -1467,6 +2935,43 @@ export function MediaLibrary() {
                 </select>
               </div>
             </div>
+
+            {detail.groupId && groupsById.get(detail.groupId) && (
+              <>
+                <div className="media-field">
+                  <span>{t('文件夹')}</span>
+                  <button
+                    className="media-group-link"
+                    onClick={() => enterFolder(detail.groupId || null)}
+                    title={t('进入这个文件夹')}
+                  >
+                    <Folder size={13} />
+                    <span>{groupsById.get(detail.groupId)?.name}</span>
+                    {detail.groupCaption && <em>· {detail.groupCaption}</em>}
+                    <ChevronRight size={13} />
+                  </button>
+                </div>
+                <label className="media-field">
+                  <span>{t('文件夹内说明')}</span>
+                  <input
+                    className="input"
+                    maxLength={20}
+                    value={captionDrafts[detail.rel] ?? detail.groupCaption ?? ''}
+                    placeholder={t('如：正面 / 红色款 / 64GB（插入整组时作为图片说明）')}
+                    onChange={(e) =>
+                      setCaptionDrafts((prev) => ({ ...prev, [detail.rel]: e.target.value }))
+                    }
+                    onBlur={() => void commitCaption(detail)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                  />
+                </label>
+              </>
+            )}
 
             <div className="media-field">
               <span>{t('标签')}</span>
@@ -1671,6 +3176,7 @@ export function MediaLibrary() {
           onChange={(categories) => {
             const ids = new Set(categories.map((item) => item.id));
             setCatalog((prev) => ({
+              ...prev,
               categories,
               // 分类被删掉后，本地列表里的归属也要跟着清掉，不然筛选和详情会指向一个不存在的分类
               items: prev.items.map((item) =>
@@ -1684,6 +3190,164 @@ export function MediaLibrary() {
             );
           }}
           onClose={() => setCatOpen(false)}
+        />
+      )}
+
+      {groupDialog &&
+        createPortal(
+          <div className="overlay media-group-overlay">
+            <div className="modal media-group-modal" role="dialog" aria-modal="true">
+              <div className="modal-head">
+                <div>
+                  <div className="modal-title">
+                    {groupDialog.parentId ? t('新建子文件夹') : t('新建文件夹')}
+                  </div>
+                  <div className="modal-desc">
+                    {groupDialog.rels.length
+                      ? t('把选中的图片放进新文件夹；之后还能在里面继续建子文件夹。')
+                      : t('先建一个空文件夹，再往里放图片或建子文件夹。')}
+                  </div>
+                </div>
+                <button className="media-icon-btn" onClick={() => setGroupDialog(null)} title={t('关闭')}>
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="media-group-dialog-body">
+                <label className="media-field">
+                  <span>{t('文件夹名称')}</span>
+                  <input
+                    autoFocus
+                    className="input"
+                    value={groupDialog.name}
+                    maxLength={60}
+                    onChange={(e) =>
+                      setGroupDialog((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void submitGroupDialog();
+                      }
+                    }}
+                  />
+                </label>
+                <label className="media-field">
+                  <span>{t('文件夹备注')}</span>
+                  <textarea
+                    className="input media-note"
+                    rows={2}
+                    maxLength={2000}
+                    value={groupDialog.note}
+                    placeholder={t('可选：这个文件夹放什么、用在哪…')}
+                    onChange={(e) =>
+                      setGroupDialog((prev) => (prev ? { ...prev, note: e.target.value } : prev))
+                    }
+                  />
+                </label>
+                <div className="media-group-dialog-hint">
+                  {groupDialog.rels.length
+                    ? t('已选 {n} 张图片；文件夹内顺序按当前列表排列，之后还能拖动调整，第一张是封面。', {
+                        n: groupDialog.rels.length,
+                      })
+                    : t('文件夹可以多层嵌套，建好后点进去还能继续建子文件夹。')}
+                </div>
+                {groupDialog.parentId && (
+                  <div className="media-group-dialog-hint">
+                    {t('新文件夹会建在「{name}」里面。', {
+                      name: groupsById.get(groupDialog.parentId)?.name || t('当前文件夹'),
+                    })}
+                  </div>
+                )}
+              </div>
+              <div className="modal-foot">
+                <button className="btn btn-secondary" onClick={() => setGroupDialog(null)}>
+                  {t('取消')}
+                </button>
+                <button
+                  className="btn btn-primary"
+                  onClick={() => void submitGroupDialog()}
+                  disabled={!groupDialog.name.trim()}
+                >
+                  <FolderPlus size={14} />{' '}
+                  {groupDialog.parentId ? t('新建子文件夹') : t('新建文件夹')}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {groupPick &&
+        createPortal(
+          <div className="overlay media-group-overlay">
+            <div className="modal media-group-modal" role="dialog" aria-modal="true">
+              <div className="modal-head">
+                <div>
+                  <div className="modal-title">{t('移入文件夹')}</div>
+                  <div className="modal-desc">
+                    {t('把选中的图片移到已有文件夹末尾；原本在别的文件夹里的图片会移过来。')}
+                  </div>
+                </div>
+                <button className="media-icon-btn" onClick={() => setGroupPick(null)} title={t('关闭')}>
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="media-group-dialog-body">
+                <label className="media-field">
+                  <span>{t('选择文件夹')}</span>
+                  <select
+                    autoFocus
+                    className="input select"
+                    value={groupPick.groupId}
+                    onChange={(e) =>
+                      setGroupPick((prev) => (prev ? { ...prev, groupId: e.target.value } : prev))
+                    }
+                  >
+                    {folderRows.map(({ group, depth }) => (
+                      <option key={group.id} value={group.id}>
+                        {'　'.repeat(depth) +
+                          t('{name}（{n} 张）', {
+                            name: group.name,
+                            n: groupCounts.get(group.id) || 0,
+                          })}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="media-group-dialog-hint">
+                  {t('已选 {n} 张图片，将移到所选文件夹末尾。', { n: groupPick.rels.length })}
+                </div>
+                <div className="media-group-dialog-hint">
+                  {t('原本在别的文件夹里的图片会移过来，原文件夹本身保留。')}
+                </div>
+              </div>
+              <div className="modal-foot">
+                <button className="btn btn-secondary" onClick={() => setGroupPick(null)}>
+                  {t('取消')}
+                </button>
+                <button
+                  className="btn btn-primary"
+                  onClick={() => void submitAddToGroup()}
+                  disabled={!groupPick.groupId}
+                >
+                  <FolderTree size={14} /> {t('移入文件夹')}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {confirmDissolve && (
+        <ConfirmDialog
+          title={t('删除文件夹「{name}」？', {
+            name: groupsById.get(confirmDissolve)?.name || '',
+          })}
+          desc={t('文件夹里的图片和子文件夹会移到上一级；图片本身、备注和笔记里的链接都还在。')}
+          confirmLabel={t('删除文件夹')}
+          danger
+          onCancel={() => setConfirmDissolve(null)}
+          onConfirm={() => void doDissolveGroup()}
         />
       )}
 

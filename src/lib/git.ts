@@ -19,6 +19,7 @@ import { invalidateAssetIndex, mergeAssetsIndexJson } from './assetIndex';
 import { mergePrivacyJson } from './privacySync';
 import { mergeKeysJson } from './keySync';
 import { mergeNotebookJson } from './notebookMap';
+import { mergeNoteOrderJson } from './noteOrder';
 import { log } from './log';
 import { t } from './i18n';
 
@@ -979,6 +980,11 @@ function mergeDriverFactory(keepOurs = false) {
     // 笔记本映射表：两边各自改名 / 新建笔记本时按条目取较新的，ID 目录不会各写各的
     if (path === 'notebooks.json') {
       const merged = mergeNotebookJson(ours, theirs);
+      if (merged) return { cleanMerge: true, mergedText: merged };
+    }
+    // 笔记排序记录：两边各自拖过顺序时按笔记本取较新的那一份，不必生成冲突副本
+    if (path === 'note-order.json') {
+      const merged = mergeNoteOrderJson(ours, theirs);
       if (merged) return { cleanMerge: true, mergedText: merged };
     }
     return { cleanMerge: false, mergedText: '' };

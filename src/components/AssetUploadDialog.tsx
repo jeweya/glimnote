@@ -15,14 +15,26 @@ import {
   replaceAssetReferences,
   uploadLocalAsset,
 } from '../lib/assetLibrary';
+import { appendMediaGroupMembers, updateAssetMeta } from '../lib/assetIndex';
 import { archiveOriginalToCache } from '../lib/mediaLibrary';
+import {
+  applyRemoteImageMappings,
+  remoteImageName,
+  shortRemoteLabel,
+  uploadRemoteImage,
+} from '../lib/remoteImages';
+import { CategorySelect } from './CategorySelect';
+import { GroupSelect } from './GroupSelect';
 
 export interface AssetTarget {
-  abs: string;
+  /** 仓库内的绝对路径（本地上传时必填） */
+  abs?: string;
   rel?: string;
   name?: string;
   size?: number;
   image?: boolean;
+  /** 第三方图片地址：右击外链图片「转存到七牛云」时使用 */
+  remoteUrl?: string;
 }
 
 interface Props {
@@ -41,22 +53,33 @@ interface Props {
 export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
   const t = useT();
   const toast = useApp((s) => s.toast);
-  const rel = target.rel ?? target.abs.slice(ROOT.length + 1);
-  const name = target.name ?? assetDisplayName(rel);
-  const image = target.image ?? isImageAsset(rel);
+  const remote = Boolean(target.remoteUrl);
+  const rel = target.rel ?? (target.abs ? target.abs.slice(ROOT.length + 1) : shortRemoteLabel(target.remoteUrl || ''));
+  const name = target.name ?? (remote && target.remoteUrl ? remoteImageName(target.remoteUrl) : assetDisplayName(rel));
+  const image = target.image ?? (remote || isImageAsset(rel));
   const [size, setSize] = useState(target.size ?? 0);
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  /** 上传后归入的素材分类；空串表示不归类 */
+  const [categoryId, setCategoryId] = useState('');
+  /** 上传后追加到的已有图组；空串表示不加入 */
+  const [groupId, setGroupId] = useState('');
 
   useEffect(() => {
     let alive = true;
-    if (!target.size) {
+    if (target.remoteUrl) {
+      setPreview(target.remoteUrl);
+      return () => {
+        alive = false;
+      };
+    }
+    if (!target.size && target.abs) {
       void pathSize(target.abs).then((r) => {
         if (alive) setSize(r.bytes);
       }).catch(() => {});
     }
-    if (image) {
+    if (image && target.abs) {
       void loadAssetUrl(target.abs).then((url) => {
         if (alive) setPreview(url);
       });
@@ -64,7 +87,7 @@ export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
     return () => {
       alive = false;
     };
-  }, [target.abs, target.size, image]);
+  }, [target.abs, target.remoteUrl, target.size, image]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -82,17 +105,37 @@ export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
     setBusy(true);
     setError('');
     try {
-      const { url } = await uploadLocalAsset(target.abs);
+      if (remote && target.remoteUrl) {
+        const url = await uploadRemoteImage(target.remoteUrl, {
+          categoryId: categoryId || null,
+          groupId: groupId || null,
+        });
+        const replaced = applyRemoteImageMappings([{ from: target.remoteUrl, to: url }]);
+        if (replaced) toast(t('已转存到七牛云，笔记里的链接已替换'), 'success');
+        else toast(t('图片已上传到七牛云，但笔记里没找到对应链接，请刷新后再试'), 'warn');
+        // 素材库可能正开着：广播一次让「云端文件」立刻出现这张图
+        window.dispatchEvent(new Event(ASSETS_CHANGED_EVENT));
+        onUploaded?.({ url, deleted: false, remaining: 0 });
+        onClose();
+        return;
+      }
+      if (!target.abs) throw new Error('找不到要上传的文件');
+      const abs = target.abs;
+      const { url } = await uploadLocalAsset(abs);
       await markAssetUploaded(rel, url, size);
-      const result = await replaceAssetReferences(target.abs, url);
+      // 选了分类就顺手归好；没选则保留素材原来的分类
+      if (categoryId) await updateAssetMeta(rel, { categoryId });
+      // 选了图组就追加到组尾；失败不影响上传本身
+      if (groupId) await appendMediaGroupMembers(groupId, [rel]).catch(() => {});
+      const result = await replaceAssetReferences(abs, url);
       let moved = false;
       let deleteError = '';
       // 引用全部换成云端地址后，原图留一份本机缓存，再从 Git 仓库移走
       if (result.remaining === 0) {
-        const cached = await archiveOriginalToCache({ abs: target.abs, rel });
+        const cached = await archiveOriginalToCache({ abs, rel });
         if (cached) {
           try {
-            await deleteLocalAsset(target.abs);
+            await deleteLocalAsset(abs);
             moved = true;
           } catch (err) {
             // 上传已经成功，仓库文件没删掉只是 Git 里多占一点空间，不能报成「上传失败」
@@ -136,7 +179,9 @@ export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
               {t('上传到七牛云')}
             </div>
             <div className="modal-desc">
-              {t('上传后，笔记里的引用会自动换成云端链接，原图移出 Git、留一份本机缓存。')}
+              {remote
+                ? t('上传后，笔记里的外链图片会换成七牛云地址，不再依赖原网站。')
+                : t('上传后，笔记里的引用会自动换成云端链接，原图移出 Git、留一份本机缓存。')}
             </div>
           </div>
         </div>
@@ -160,18 +205,28 @@ export function AssetUploadDialog({ target, onClose, onUploaded }: Props) {
               <div className="asset-upload-name" title={rel}>
                 {name}
               </div>
-              <div className="asset-upload-sub">
+              <div className="asset-upload-sub" title={remote ? target.remoteUrl : rel}>
                 {rel}
                 {size > 0 && <span> · {formatAssetSize(size)}</span>}
               </div>
             </div>
           </div>
 
+          <CategorySelect value={categoryId} onChange={setCategoryId} disabled={busy} />
+          {image && <GroupSelect value={groupId} onChange={setGroupId} disabled={busy} />}
+
           <div className="asset-upload-note">
-            <span>
-              <strong>{t('上传成功后会把原图移出 Git，让仓库变轻')}</strong>
-              <em>{t('电脑上会留一份本机缓存，离线也能看；如果还有引用没换干净或缓存写不进去，会保留仓库里的原文件。')}</em>
-            </span>
+            {remote ? (
+              <span>
+                <strong>{t('图片会先下载，再上传到七牛云')}</strong>
+                <em>{t('原网站以后删图或开启防盗链，也不影响这篇笔记；转存失败时会保留原来的链接。')}</em>
+              </span>
+            ) : (
+              <span>
+                <strong>{t('上传成功后会把原图移出 Git，让仓库变轻')}</strong>
+                <em>{t('电脑上会留一份本机缓存，离线也能看；如果还有引用没换干净或缓存写不进去，会保留仓库里的原文件。')}</em>
+              </span>
+            )}
           </div>
 
           {error && <div className="qiniu-msg bad">{t('上传失败：{msg}', { msg: error })}</div>}

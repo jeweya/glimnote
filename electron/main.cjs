@@ -21,7 +21,12 @@ const fsp = require('node:fs/promises');
 const { registerGitProxy } = require('./git-proxy.cjs');
 const logFile = require('./log-file.cjs');
 const { moveRepoDir } = require('./migrate.cjs');
-const { registerAiProxy, registerWebhookProxy, registerHolidayProxy } = require('./ai-proxy.cjs');
+const {
+  registerAiProxy,
+  registerWebhookProxy,
+  registerHolidayProxy,
+  registerImageProxy,
+} = require('./ai-proxy.cjs');
 const { registerOcr } = require('./ocr.cjs');
 const { createMcpHttpController, DEFAULT_PORT: MCP_HTTP_PORT } = require('./mcp-http.cjs');
 const { createCredentialStore } = require('./credentials.cjs');
@@ -3256,6 +3261,8 @@ if (autostartSetupArg) {
     registerWebhookProxy(ipcMain, net, (level, msg) => logFile.write('notify', level, msg));
     // 节假日表放在 GitCode raw 上，同样由主进程代发 GET
     registerHolidayProxy(ipcMain, net, (level, msg) => logFile.write('holiday', level, msg));
+    // 外链图片转存七牛云：图床不带 CORS 头，由主进程把图片下载后回传
+    registerImageProxy(ipcMain, net, (level, msg) => logFile.write('image', level, msg));
     // 图片文字识别：模型与 wasm 都在本机，必须在主进程里跑（见 electron/ocr.cjs）
     registerOcr(ipcMain, {
       app,

@@ -1,6 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownAZ,
+  ArrowDownToLine,
+  ArrowUpDown,
+  ArrowUpToLine,
   CalendarDays,
+  Clock,
   ExternalLink,
   FileText,
   FolderInput,
@@ -16,6 +21,7 @@ import {
 import { useApp } from '../store/app';
 import type { Note } from '../lib/markdown';
 import {
+  sortNotesByTitle,
   visibleNotes,
   viewTitle,
   SMART_LABELS,
@@ -32,9 +38,9 @@ import { ConfirmDialog } from './Confirm';
 import { useTrashConfirm } from './TrashConfirm';
 import { Menu, type MenuEntry } from './Menu';
 import { CalendarPanel } from './CalendarPanel';
-import { PastPanel } from './PastPanel';
 import { usePrivacy } from '../store/privacy';
 import { folderHasLock, noteNeedsPassword } from '../lib/privacy';
+import { applyManualOrder, loadNoteOrderBook, setNoteOrderIds, setNoteSortMode, type NoteOrderBook, type NoteSortMode } from '../lib/noteOrder';
 import { useT } from '../lib/i18n';
 
 type AllRange = 'all' | 'today' | 'week' | 'month' | 'pinned';
@@ -66,7 +72,6 @@ export function NoteList() {
   const current = useApp((s) => s.current);
   const sidebarOpen = useApp((s) => s.sidebarOpen);
   const select = useApp((s) => s.select);
-  const setView = useApp((s) => s.setView);
   const setQuery = useApp((s) => s.setQuery);
   const create = useApp((s) => s.create);
   const openDaily = useApp((s) => s.openDaily);
@@ -79,11 +84,34 @@ export function NoteList() {
   const setMoveNote = useApp((s) => s.setMoveNote);
   const draggingNote = useApp((s) => s.draggingNote);
   const setDraggingNote = useApp((s) => s.setDraggingNote);
+  const markPending = useApp((s) => s.markPending);
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [day, setDay] = useState(() => dateKey());
   const [allRange, setAllRange] = useState<AllRange>('all');
+  // 排序方式和自定义顺序都记在仓库的 .glimnote/note-order.json 里，跟着 Git 同步
+  const [orderBook, setOrderBook] = useState<NoteOrderBook>({});
+  const [dropHint, setDropHint] = useState<{ id: string; after: boolean } | null>(null);
+  // 排序记录是异步读仓库的：本机拖完、另一台设备同步下来之后都要重新取一次
+  useEffect(() => {
+    let alive = true;
+    const sync = () => {
+      void loadNoteOrderBook()
+        .then((next) => {
+          if (alive) setOrderBook(next);
+        })
+        .catch(() => {});
+    };
+    sync();
+    window.addEventListener('glimnote:note-order-changed', sync);
+    window.addEventListener('glimnote:repo-refreshed', sync);
+    return () => {
+      alive = false;
+      window.removeEventListener('glimnote:note-order-changed', sync);
+      window.removeEventListener('glimnote:repo-refreshed', sync);
+    };
+  }, []);
   const searchTerms = useMemo(() => highlightTermsOf(query), [query]);
   const privacy = usePrivacy();
   const requestOpenNote = usePrivacy((s) => s.requestOpenNote);
@@ -112,12 +140,79 @@ export function NoteList() {
   }, [isTrash, trash, notes, view, query, calendar, day]);
 
   // 「全部笔记」里的筛选和搜索是叠加的：先按关键词搜，再按时间或置顶收窄
-  const list = useMemo(() => {
+  const filtered = useMemo(() => {
     if (!isAllView || allRange === 'all') return baseList;
     if (allRange === 'pinned') return baseList.filter((n) => n.pinned);
     const cutoff = rangeCutoff(allRange);
     return baseList.filter((n) => +new Date(n.updated) >= cutoff);
   }, [baseList, isAllView, allRange]);
+
+  const notebookView = view.type === 'notebook';
+  const viewKey = notebookView ? view.value || '' : '';
+  const sortMode: NoteSortMode = notebookView ? orderBook[viewKey]?.mode || 'updated' : 'updated';
+  // 搜索时按相关度走，拖动排序会打乱结果，所以只在没有关键词时生效
+  const canManualSort = notebookView && !query.trim();
+  const manualOrder = canManualSort && sortMode === 'manual';
+  const savedOrder = viewKey ? orderBook[viewKey]?.order : undefined;
+
+  const list = useMemo(() => {
+    if (manualOrder) return applyManualOrder(filtered, savedOrder || []);
+    if (notebookView && sortMode === 'title') return sortNotesByTitle(filtered);
+    return filtered;
+  }, [filtered, manualOrder, savedOrder, notebookView, sortMode]);
+
+  const changeSortMode = (next: NoteSortMode) => {
+    if (!notebookView || next === sortMode) return;
+    // 第一次切到手动：先记下现在屏幕上的顺序，切换时列表不会突然跳一下；
+    // 之前排过就保留那份顺序，来回切不会把自己的调整弄丢
+    const initial = next === 'manual' && !savedOrder?.length ? filtered.map((n) => n.id) : undefined;
+    // 先乐观更新界面，再异步写进仓库；写完后 markPending 让同步把它一起提交
+    setOrderBook((prev) => ({
+      ...prev,
+      [viewKey]: {
+        mode: next,
+        order: initial ?? prev[viewKey]?.order ?? [],
+        updatedAt: prev[viewKey]?.updatedAt || new Date().toISOString(),
+      },
+    }));
+    void setNoteSortMode(viewKey, next, initial)
+      .then(() => markPending())
+      .catch(() => {});
+  };
+
+  /** 把一份新顺序写进仓库：界面先乐观更新，再异步落盘并标记待同步 */
+  const persistOrder = (ids: string[]) => {
+    setOrderBook((prev) => ({
+      ...prev,
+      [viewKey]: {
+        mode: 'manual',
+        order: ids,
+        updatedAt: prev[viewKey]?.updatedAt || new Date().toISOString(),
+      },
+    }));
+    void setNoteOrderIds(viewKey, ids)
+      .then(() => markPending())
+      .catch(() => {});
+  };
+
+  /** 把 fromId 放到 toId 的前面 / 后面；拖动结束时把整份顺序落盘 */
+  const reorderNote = (fromId: string, toId: string, after: boolean) => {
+    if (fromId === toId) return;
+    const ids = list.map((n) => n.id).filter((id) => id !== fromId);
+    const at = ids.indexOf(toId);
+    if (at < 0) return;
+    ids.splice(at + (after ? 1 : 0), 0, fromId);
+    persistOrder(ids);
+  };
+
+  /** 右键「移到最前 / 最后」：不用拖动，快速把笔记放到这一级的边上 */
+  const moveNoteToEdge = (id: string, edge: 'first' | 'last') => {
+    if (!manualOrder) return;
+    const ids = list.map((n) => n.id).filter((nid) => nid !== id);
+    if (edge === 'first') ids.unshift(id);
+    else ids.push(id);
+    persistOrder(ids);
+  };
 
   // 离开「全部笔记」后回到「全部」，下次进来不会莫名只剩几篇
   useEffect(() => {
@@ -173,11 +268,30 @@ export function NoteList() {
   const menuDirectLock = menuNote ? privacy.noteIds.includes(menuNote.id) : false;
   const menuItems: (MenuEntry | 'sep')[] = menuNote
     ? [
-        {
-          label: menuNote.pinned ? t('取消置顶') : t('置顶'),
-          icon: <Pin size={14} />,
-          onClick: () => togglePin(menuNote.id),
-        },
+        // 自定义顺序下置顶不影响排序，改成两个「移到边上」的快捷操作
+        ...(manualOrder && !isTrash
+          ? ([
+              {
+                label: t('移到最前'),
+                icon: <ArrowUpToLine size={14} />,
+                disabled: list[0]?.id === menuNote.id,
+                onClick: () => moveNoteToEdge(menuNote.id, 'first'),
+              },
+              {
+                label: t('移到最后'),
+                icon: <ArrowDownToLine size={14} />,
+                disabled: list[list.length - 1]?.id === menuNote.id,
+                onClick: () => moveNoteToEdge(menuNote.id, 'last'),
+              },
+              'sep',
+            ] as (MenuEntry | 'sep')[])
+          : [
+              {
+                label: menuNote.pinned ? t('取消置顶') : t('置顶'),
+                icon: <Pin size={14} />,
+                onClick: () => togglePin(menuNote.id),
+              },
+            ]),
         menuDirectLock && !isTrash
           ? {
               label: t('解除隐私锁'),
@@ -231,6 +345,8 @@ export function NoteList() {
   const renderRow = (note: Note) => {
     const active = current?.id === note.id;
     const locked = noteNeedsPassword(note, privacy, privacy.unlocked);
+    const manualSort = manualOrder && !isTrash;
+    const hint = dropHint?.id === note.id ? dropHint : null;
     const snippet =
       !locked && query.trim() && searchTerms[0] ? excerptAround(note.content, searchTerms[0], 56) : note.excerpt;
     const open = () => {
@@ -247,7 +363,9 @@ export function NoteList() {
           active && 'active',
           isTrash && 'trash',
           locked && 'locked',
+          manualSort && 'manual-sort',
           draggingNote === note.id && 'dragging',
+          hint && (hint.after ? 'drop-after' : 'drop-before'),
         )}
         onClick={open}
         onDoubleClick={(e) => {
@@ -269,8 +387,35 @@ export function NoteList() {
           e.dataTransfer.setData('text/plain', note.id);
           e.dataTransfer.effectAllowed = 'move';
           setDraggingNote(note.id);
+          setDropHint(null);
         }}
-        onDragEnd={() => setDraggingNote(null)}
+        onDragEnd={() => {
+          setDraggingNote(null);
+          setDropHint(null);
+        }}
+        onDragOver={(e) => {
+          if (!manualSort || !draggingNote || draggingNote === note.id) return;
+          // 只有自定义排序时，行与行之间才接住拖放；平时拖到侧栏移动笔记本
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          const rect = e.currentTarget.getBoundingClientRect();
+          const after = e.clientY > rect.top + rect.height / 2;
+          setDropHint((prev) => (prev && prev.id === note.id && prev.after === after ? prev : { id: note.id, after }));
+        }}
+        onDragLeave={(e) => {
+          if (!manualSort) return;
+          const next = e.relatedTarget as Node | null;
+          if (next && e.currentTarget.contains(next)) return;
+          setDropHint((prev) => (prev && prev.id === note.id ? null : prev));
+        }}
+        onDrop={(e) => {
+          if (!manualSort || !draggingNote) return;
+          e.preventDefault();
+          e.stopPropagation();
+          reorderNote(draggingNote, note.id, hint?.after ?? false);
+          setDropHint(null);
+          setDraggingNote(null);
+        }}
         onContextMenu={(e) => {
           if (isTrash) return;
           e.preventDefault();
@@ -323,9 +468,16 @@ export function NoteList() {
             </>
           ) : (
             <>
-              <button className="icon-btn" title={note.pinned ? t('取消置顶') : t('置顶')} onClick={() => togglePin(note.id)}>
-                <Pin size={14} style={note.pinned ? { color: 'var(--accent)' } : undefined} />
-              </button>
+              {/* 置顶只影响「按修改时间」的顺序，自定义顺序下不再显示这个按钮 */}
+              {!manualSort && (
+                <button
+                  className="icon-btn"
+                  title={note.pinned ? t('取消置顶') : t('置顶')}
+                  onClick={() => togglePin(note.id)}
+                >
+                  <Pin size={14} style={note.pinned ? { color: 'var(--accent)' } : undefined} />
+                </button>
+              )}
               <button className="icon-btn" title={t('移到回收站')} onClick={() => requestTrash(note.id)}>
                 <Trash2 size={14} />
               </button>
@@ -388,6 +540,42 @@ export function NoteList() {
         )}
       </div>
 
+      {notebookView && !query.trim() && (
+        <div className="list-sort-row" role="tablist" aria-label={t('排序方式')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sortMode === 'updated'}
+            className={cn('list-filter-chip', sortMode === 'updated' && 'on')}
+            onClick={() => changeSortMode('updated')}
+          >
+            <Clock size={12} strokeWidth={1.9} />
+            {t('修改时间')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sortMode === 'title'}
+            className={cn('list-filter-chip', sortMode === 'title' && 'on')}
+            onClick={() => changeSortMode('title')}
+          >
+            <ArrowDownAZ size={12} strokeWidth={1.9} />
+            {t('标题')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sortMode === 'manual'}
+            className={cn('list-filter-chip', sortMode === 'manual' && 'on')}
+            onClick={() => changeSortMode('manual')}
+            title={t('拖动笔记调整顺序')}
+          >
+            <ArrowUpDown size={12} strokeWidth={1.9} />
+            {t('自定义')}
+          </button>
+        </div>
+      )}
+
       {isAllView && (
         <div className="list-filter-row" role="tablist" aria-label={t('按修改时间筛选')}>
           {ALL_RANGES.map((range) => (
@@ -403,16 +591,6 @@ export function NoteList() {
             </button>
           ))}
         </div>
-      )}
-
-      {!isTrash && !calendar && !timeline && !query.trim() && !(isAllView && allRange !== 'all') && (
-        <PastPanel
-          notes={notes}
-          onOpen={(note) => {
-            setView({ type: 'notebook', value: note.notebook || 'inbox' });
-            select(note.id);
-          }}
-        />
       )}
 
       {calendar && (
@@ -491,7 +669,11 @@ export function NoteList() {
                   ? '按相关度排序'
                   : timeline
                     ? '按修改时间分组'
-                    : '按更新时间',
+                    : manualOrder
+                      ? '自定义顺序'
+                      : notebookView && sortMode === 'title'
+                        ? '按标题'
+                        : '按更新时间',
           )}
         </span>
         <span>{t('{n} 篇', { n: list.length })}</span>

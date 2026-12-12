@@ -166,4 +166,88 @@ function registerHolidayProxy(ipcMain, net, log = () => {}) {
   });
 }
 
-module.exports = { registerAiProxy, registerWebhookProxy, registerHolidayProxy, assertUrl };
+/**
+ * 外链图片下载代理：把网页里粘进来的图片转存到七牛云时，先要把原图下载下来。
+ * 图床普遍不带 CORS 头，渲染进程直接 fetch 会失败，这里由主进程代发 GET，
+ * 把图片内容以 base64 回传给渲染进程，再走七牛直传。
+ *
+ * 只允许 http/https，限制响应大小和时长，并检查确实是图片，
+ * 避免被误当成通用下载器。
+ */
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+/** 有些图床的 Content-Type 是 octet-stream，按文件头补一次判断 */
+function sniffImageType(buf) {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 6 && buf.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+  if (
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (buf.length >= 2 && buf.toString('ascii', 0, 2) === 'BM') return 'image/bmp';
+  if (buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp') {
+    const brand = buf.toString('ascii', 8, 12);
+    if (brand === 'avif' || brand === 'avis') return 'image/avif';
+  }
+  const head = buf.subarray(0, 200).toString('utf8').trimStart().toLowerCase();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml';
+  return '';
+}
+
+function imageUrlOf(raw) {
+  let url;
+  try {
+    url = new URL(String(raw || ''));
+  } catch {
+    throw new Error('图片地址格式不正确');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('图片地址必须是 http 或 https 链接');
+  }
+  return url;
+}
+
+function registerImageProxy(ipcMain, net, log = () => {}) {
+  ipcMain.handle('image:fetch', async (_e, raw) => {
+    const url = imageUrlOf(raw);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const res = await net.fetch(url.toString(), {
+        headers: {
+          Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Glimnote/1.0 Safari/537.36',
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`图片下载失败（HTTP ${res.status}）`);
+      const length = Number(res.headers.get('content-length') || 0);
+      if (length > MAX_IMAGE_BYTES) throw new Error('图片太大（超过 20MB），请先压缩再转存');
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > MAX_IMAGE_BYTES) throw new Error('图片太大（超过 20MB），请先压缩再转存');
+      const declared = String(res.headers.get('content-type') || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const type = declared.startsWith('image/') ? declared : sniffImageType(buf);
+      if (!type) throw new Error('这个地址返回的不是图片，可能被网站拦截了');
+      log('info', `外链图片 ${url.host}${url.pathname} → ${res.status} · ${buf.byteLength}B`);
+      return { contentType: type, base64: buf.toString('base64') };
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error('图片下载超时，请检查网络或图片地址');
+      log('warn', `外链图片下载失败 ${url.host}：${(e && e.message) || e}`);
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+}
+
+module.exports = { registerAiProxy, registerWebhookProxy, registerHolidayProxy, registerImageProxy, assertUrl };

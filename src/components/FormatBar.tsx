@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type MouseEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { EditorView } from '@codemirror/view';
 import {
   AlignCenter,
@@ -7,6 +8,7 @@ import {
   Bold,
   BookMarked,
   ChevronDown,
+  CloudDownload,
   Eye,
   EyeOff,
   FileCode2,
@@ -15,6 +17,7 @@ import {
   Link2,
   List,
   ListOrdered,
+  Loader2,
   Minus,
   MoreVertical,
   Palette,
@@ -58,9 +61,18 @@ import {
 import type { ParsedTable } from '../lib/table';
 import { cn } from '../lib/utils';
 import { useApp } from '../store/app';
+import { isQiniuEnabled, readQiniuConfig, requestQiniuSectionJump } from '../lib/qiniu';
+import {
+  applyRemoteImageMappings,
+  collectRemoteImageUrls,
+  countExpiredFeishuImages,
+  uploadRemoteImage,
+} from '../lib/remoteImages';
+import { ASSETS_CHANGED_EVENT } from '../lib/assetLibrary';
 import { CodeModal } from './CodeModal';
 import { useT } from '../lib/i18n';
 import { TableModal } from './TableModal';
+import { RemoteTransferDialog } from './RemoteTransferDialog';
 
 const TEXT_COLORS = [
   { name: '红色', value: '#e5484d' },
@@ -170,6 +182,11 @@ export function FormatBar({ notePath, live, onToggleLive, onNotice, actions }: P
   const wide = barWidth >= 1020;
   /** 附件、分页符是插入里的低频项：宽度很富余才直接摆出来，否则收进 ⋯ */
   const showRareInsert = !wide && barWidth >= 900;
+  /** 一键转存外链图片的进度；null 表示当前没在转存 */
+  const [transfer, setTransfer] = useState<{ done: number; total: number; failed: number } | null>(null);
+  /** 转存前先让用户确认数量、顺手选个分类；null 表示没在确认 */
+  const [remoteAsk, setRemoteAsk] = useState<{ urls: string[] } | null>(null);
+  const toast = useApp((s) => s.toast);
 
   useLayoutEffect(() => {
     const el = barRef.current;
@@ -448,6 +465,72 @@ export function FormatBar({ notePath, live, onToggleLive, onNotice, actions }: P
     }
   };
 
+  /**
+   * 一键把本页所有第三方图片转存到七牛云。
+   * 先把数量告诉用户并让用户选个分类，确认后逐张下载上传，期间在底部显示进度；
+   * 全部结束后一次性替换笔记里的链接。失败的单张保留原地址，不影响其它图片。
+   */
+  const transferRemoteImages = async () => {
+    if (transfer || remoteAsk) return;
+    const rich = getActiveRichEditor();
+    const markdown = rich ? rich.getMarkdown() : getActiveView()?.state.doc.toString() || '';
+    const urls = collectRemoteImageUrls(markdown);
+    setPop(null);
+    // 无论有没有外链图片都先弹窗说清楚数量：没有就告诉用户不用转，
+    // 有就必须再点一次「确认转存」，避免手滑直接开始下载上传。
+    if (!urls.length) {
+      setRemoteAsk({ urls });
+      return;
+    }
+    if (!readQiniuConfig()) {
+      toast(t('先配置七牛云，再回来转存外链图片'), 'warn');
+      useApp.getState().setSettings(true, 'storage');
+      requestQiniuSectionJump();
+      return;
+    }
+    if (!isQiniuEnabled()) {
+      toast(t('云存储开关是关着的，先在设置里打开再转存'), 'warn');
+      useApp.getState().setSettings(true, 'storage');
+      requestQiniuSectionJump();
+      return;
+    }
+    setRemoteAsk({ urls });
+  };
+
+  const startRemoteTransfer = async (categoryId: string | null, groupId: string | null) => {
+    const urls = remoteAsk?.urls || [];
+    setRemoteAsk(null);
+    if (!urls.length || transfer) return;
+    setTransfer({ done: 0, total: urls.length, failed: 0 });
+    const mapping: { from: string; to: string }[] = [];
+    let failed = 0;
+    let firstError = '';
+    for (const url of urls) {
+      try {
+        const to = await uploadRemoteImage(url, { categoryId, groupId });
+        mapping.push({ from: url, to });
+      } catch (err) {
+        failed += 1;
+        if (!firstError) firstError = err instanceof Error ? err.message : String(err);
+      }
+      setTransfer({ done: mapping.length + failed, total: urls.length, failed });
+    }
+    const applied = applyRemoteImageMappings(mapping);
+    setTransfer(null);
+    if (mapping.length) {
+      // 素材库可能正开着：广播一次，新转存的图片立刻出现在云端列表里
+      window.dispatchEvent(new Event(ASSETS_CHANGED_EVENT));
+      if (applied) toast(t('已转存 {n} 张外链图片到七牛云', { n: mapping.length }), 'success');
+      else toast(t('图片已上传，但笔记里没找到对应链接，请刷新后再试'), 'warn');
+    }
+    if (failed) {
+      toast(
+        t('有 {n} 张图片转存失败：{reason}', { n: failed, reason: firstError || t('未知原因') }),
+        'warn',
+      );
+    }
+  };
+
   const pickColor = (kind: 'text' | 'bg', value: string) => {
     setPop(null);
     const props: Record<string, string | null> =
@@ -527,6 +610,13 @@ export function FormatBar({ notePath, live, onToggleLive, onNotice, actions }: P
       title: t('插入图片…'),
       icon: ImageIcon,
       run: insertNow(() => fileRef.current?.click()),
+    },
+    {
+      key: 'remote-qiniu',
+      label: t('外链图片转存七牛云'),
+      title: t('把本页所有外链图片转存到七牛云'),
+      icon: CloudDownload,
+      run: () => void transferRemoteImages(),
     },
     {
       key: 'attach',
@@ -943,6 +1033,25 @@ export function FormatBar({ notePath, live, onToggleLive, onNotice, actions }: P
         initial={tableEdit?.data || null}
         onClose={() => setTableEdit(null)}
       />
+      {remoteAsk && (
+        <RemoteTransferDialog
+          count={remoteAsk.urls.length}
+          expiredFeishu={countExpiredFeishuImages(remoteAsk.urls)}
+          onClose={() => setRemoteAsk(null)}
+          onStart={(categoryId, groupId) => void startRemoteTransfer(categoryId, groupId)}
+        />
+      )}
+      {/* 转存期间在底部显示进度：不挡操作，也不占工具条 */}
+      {transfer &&
+        createPortal(
+          <div className="remote-transfer-pill" role="status" aria-live="polite">
+            <Loader2 size={14} className="spin" />
+            <span>
+              {t('正在转存外链图片 {done}/{total}', { done: transfer.done, total: transfer.total })}
+            </span>
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

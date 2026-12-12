@@ -1722,99 +1722,6 @@
   }
 }
 
-/* ---------- 那年今日 ---------- */
-.past-card {
-  flex: 0 0 auto;
-  margin: 0 12px 8px;
-  padding: 8px 10px 9px;
-  border-radius: var(--r-md);
-  background: var(--surface);
-}
-.past-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-bottom: 4px;
-}
-.past-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-regular);
-  color: var(--text-1);
-  white-space: nowrap;
-}
-.past-title svg {
-  color: var(--accent);
-}
-.past-sub {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-2xs);
-  color: var(--text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.past-close {
-  width: 20px;
-  height: 20px;
-  color: var(--text-3);
-  opacity: 0.65;
-}
-.past-close:hover {
-  opacity: 1;
-}
-.past-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-.past-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  width: 100%;
-  padding: 4px 6px;
-  border-radius: var(--r-sm);
-  text-align: left;
-  transition: background-color var(--dur-micro) var(--ease-out);
-}
-.past-item:hover {
-  background: var(--surface-2);
-}
-.past-when {
-  flex: 0 0 auto;
-  margin-top: 1px;
-  padding: 1px 5px;
-  border-radius: var(--r-sm);
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  font-size: var(--fs-2xs);
-  white-space: nowrap;
-}
-.past-text {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-.past-name,
-.past-ex {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.past-name {
-  font-size: var(--fs-base);
-  color: var(--text-1);
-}
-.past-ex {
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-}
-
 /* ---------- 图片灯箱 ---------- */
 .lightbox {
   position: fixed;
@@ -5993,6 +5900,41 @@ button.ext-link {
   font-size: var(--fs-xs);
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+}
+/* 点中图片后贴在右缘的圆点手柄：左右直接拖动改宽度 */
+.rich-img-grip {
+  position: absolute;
+  z-index: 71;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 2px solid var(--surface);
+  border-radius: var(--r-full);
+  background: var(--accent);
+  box-shadow: var(--shadow-1);
+  cursor: col-resize;
+  touch-action: none;
+  opacity: 0.85;
+  transition:
+    opacity var(--dur-micro),
+    transform var(--dur-micro);
+}
+/* 把可抓取的区域放大一圈，圆点本身不用做得太大 */
+.rich-img-grip::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: var(--r-full);
+}
+.rich-img-grip:hover,
+.rich-img-grip:focus-visible {
+  opacity: 1;
+  transform: scale(1.12);
+  outline: none;
+}
+.rich-img-grip:active {
+  opacity: 1;
+  transform: scale(1.18);
 }
 .rich-objbar-sep {
   width: 1px;
@@ -10259,4 +10201,180 @@ button.ext-link {
   font-size: var(--fs-xs);
   line-height: 1.55;
   color: var(--text-3);
+}
+
+/* 一键转存外链图片：底部居中的轻量进度条，不挡编辑操作 */
+.remote-transfer-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+  z-index: 190;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 15px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  box-shadow: var(--shadow-2);
+  pointer-events: none;
+  animation: slide-in var(--dur-std) var(--ease-out);
+}
+
+/* 上传 / 转存前选择素材分类 */
+.category-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.category-pick > span {
+  flex: 0 0 auto;
+}
+.category-pick .select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ---------- 转存外链图片确认弹窗 ---------- */
+.remote-transfer-modal {
+  width: min(500px, calc(100vw - 32px));
+}
+.remote-transfer-modal .modal-head {
+  /* 给右上角关闭按钮让位，标题和说明不会钻到它下面 */
+  padding-right: 48px;
+}
+.remote-transfer-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+.remote-transfer-icon {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  color: var(--info);
+  background: color-mix(in srgb, var(--info) 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--info) 22%, var(--line));
+}
+.remote-transfer-icon.is-empty {
+  color: var(--text-3);
+  background: var(--surface-2);
+  border-color: var(--line);
+}
+.remote-transfer-modal .modal-title {
+  line-height: 1.3;
+}
+.remote-transfer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 0 var(--sp-5) var(--sp-4);
+}
+.remote-transfer-expired {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--line));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+  color: var(--warning);
+}
+.remote-transfer-expired > svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+.remote-transfer-expired > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.remote-transfer-expired strong {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-1);
+}
+.remote-transfer-expired em {
+  font-style: normal;
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.remote-transfer-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 13px 15px;
+  border: 1px solid color-mix(in srgb, var(--info) 18%, var(--line));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--info) 5%, var(--surface));
+}
+.remote-transfer-count {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-1);
+}
+.remote-transfer-count b {
+  font-size: 26px;
+  line-height: 1;
+  font-weight: var(--fw-bold);
+  letter-spacing: -0.02em;
+}
+.remote-transfer-summary em {
+  font-style: normal;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.remote-transfer-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.remote-transfer-fields .category-pick {
+  gap: 12px;
+}
+.remote-transfer-fields .category-pick > span {
+  min-width: 56px;
+  color: var(--text-3);
+}
+.remote-transfer-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 24px 20px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
+  background: var(--canvas);
+  text-align: center;
+  color: var(--text-3);
+}
+.remote-transfer-empty svg {
+  margin-bottom: 2px;
+  opacity: 0.7;
+}
+.remote-transfer-empty strong {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-2);
+}
+.remote-transfer-empty em {
+  font-style: normal;
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  max-width: 300px;
 }

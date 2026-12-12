@@ -88,6 +88,8 @@ contextBridge.exposeInMainWorld('glimnote', {
   webhookSend: (req) => invoke('webhook:send', req),
   // 节假日表同样走主进程（GitCode raw 不带 CORS 头）
   holidayFetch: (url) => invoke('holiday:fetch', url),
+  // 外链图片转存七牛云：图床普遍不带 CORS 头，由主进程下载后回传 base64
+  fetchImage: (url) => invoke('image:fetch', url),
   // 图片文字识别：tesseract 在主进程里跑，渲染层只发请求、收进度
   ocrImage: (payload) => invoke('ocr:recognize', payload),
   ocrInfo: () => invoke('ocr:info'),

@@ -488,6 +488,8 @@ const EN: Record<string, string> = {
   没有符合条件的待办: 'No tasks match',
   '换一个筛选，或清除筛选': 'Try another filter, or clear filters',
   清除筛选: 'Clear filters',
+  '按类型、来源、分类和标签筛选': 'Filter by type, source, category, and tags',
+  取消这个筛选: 'Remove this filter',
   已完成: 'Completed',
   完成时间范围: 'Completion range',
   这个区间还没有完成的待办: 'No completed tasks in this range',
@@ -905,14 +907,11 @@ const EN: Record<string, string> = {
     'Off by default; when on, AI writes a 2–4 sentence summary from the completed items, only in this recap.',
   '默认关闭；打开开关时会提醒先配置模型。': 'Off by default; turning it on will prompt you to configure a model first.',
 
-  // 待办回收站 / 统计 / 那年今日
+  // 待办回收站 / 统计
   ' 最近连续记录了 {n} 天，保持住。': " You've written for {n} days in a row — keep it up.",
   '{label} · {notes} 篇 · {words} 字': '{label} · {notes} notes · {words} chars',
-  '上月今天 {n} 篇': '{n} from this day last month',
-  今天不再显示: "Don't show again today",
   '保留 30 天 · {n} 条': 'Kept for 30 days · {n}',
   '删除于 {time}': 'Deleted {time}',
-  '去年今天 {n} 篇': '{n} from this day last year',
   天: 'd',
   字: 'chars',
   '字。': 'characters.',
@@ -927,7 +926,6 @@ const EN: Record<string, string> = {
   '这些待办会从所有设备上永久删除，无法恢复。':
     'These tasks will be permanently deleted on all devices and cannot be recovered.',
   连续记录: 'Writing streak',
-  那年今日: 'On this day',
 
   // 待办分类 / 到点提醒
   使用这个颜色: 'Use this color',
@@ -1150,6 +1148,7 @@ const EN: Record<string, string> = {
   '勾选左侧的灵感，可以合并成一篇笔记，也可以一条条变成待办。整理完原文仍留在「已转化」。':
     'Select ideas on the left to merge into one note or turn them into tasks one by one. The originals stay under Converted.',
   取消选择: 'Clear selection',
+  '取消全部选择（Esc）': 'Deselect all (Esc)',
   '只删除灵感里的记录，整理出来的笔记和待办都还在。':
     'Only the idea records are deleted; the resulting notes and tasks remain.',
   '回车记下 · Shift + 回车换行': 'Enter to save · Shift + Enter for a new line',
@@ -1200,6 +1199,195 @@ const EN: Record<string, string> = {
   '「{title}」会移动到选中的笔记本': '"{title}" will move to the selected notebook',
   '关闭  Esc': 'Close  Esc',
   图片: 'Image',
+  // 素材图组
+  图组: 'Image group',
+  图组详情: 'Image group details',
+  按组: 'Groups',
+  平铺: 'Flat',
+  展示方式: 'View mode',
+  组成图组: 'Create group',
+  '至少选择两张图片才能组成图组': 'Select at least two images to create a group',
+  '给图组起个名字': 'Give the group a name',
+  '组成图组失败，请重试': 'Could not create the group. Please try again.',
+  '已组成图组「{name}」': 'Created image group “{name}”',
+  '把同一对象的不同角度、颜色或规格的图片关联在一起；一张图只属于一个组。':
+    'Link images of the same item from different angles, colors, or specs together; each image belongs to one group only.',
+  '已选 {n} 张图片；组内顺序按当前列表排列，之后还能拖动调整，第一张是封面。':
+    'Selected {n} images. They keep the current order; you can drag to reorder later. The first image is the cover.',
+  图组名称: 'Group name',
+  '例如：新款耳机实拍': 'e.g. New earphones, real photos',
+  整组说明: 'Group description',
+  '这组图是什么、用在哪、主图选哪张…会跟着仓库同步，也能搜到':
+    'What these images are, where they are used, which one is the main image… synced with the repository and searchable.',
+  插入整组: 'Insert group',
+  '把整组图片按顺序插入到《{name}》的正文末尾':
+    'Insert the whole group in order at the end of “{name}”',
+  查看封面: 'View cover',
+  查看封面大图: 'View cover image',
+  封面: 'Cover',
+  '封面 · 第 1 张': 'Cover · 1st image',
+  成员: 'Members',
+  总大小: 'Total size',
+  组内图片: 'Images in this group',
+  '拖动或上下移动调整顺序，第一张是封面':
+    'Drag or use the arrows to reorder; the first image is the cover',
+  拖动排序: 'Drag to reorder',
+  '查看这张图的详情': 'View this image’s details',
+  '说明，如：正面 / 红色款 / 64GB': 'Note, e.g. front / red / 64GB',
+  设为封面: 'Set as cover',
+  移出图组: 'Remove from group',
+  '组内至少两张，少一张就自动解散': 'A group needs at least two images; removing one would dissolve it',
+  '整组被这些笔记引用': 'Referenced by these notes',
+  解散图组: 'Dissolve group',
+  '解散图组「{name}」？': 'Dissolve image group “{name}”?',
+  '只会取消图片之间的关联，图片本身、备注和笔记里的链接都还在。':
+    'This only removes the link between the images. The images, notes, and links in your notes stay intact.',
+  '解散只会取消图片之间的关联，图片本身和笔记里的链接都还在。':
+    'Dissolving only removes the link between images; the images and links in your notes stay intact.',
+  '图组已解散，图片和笔记里的链接都还在': 'Group dissolved. Images and note links are unchanged.',
+  '已把这张图移出图组': 'Removed this image from the group',
+  '已把 {n} 张图插入到《{name}》的末尾': 'Inserted {n} images at the end of “{name}”',
+  '这组图片没有可用的地址': 'These images have no usable address',
+  '{n} 张图片': '{n} images',
+  '图组 · {n} 张图片': 'Group · {n} images',
+  '{n} 个图组': '{n} groups',
+  '把同一对象的关联图片折叠成一个图组': 'Fold related images of the same item into one group',
+  每张图片单独显示: 'Show every image separately',
+  收起成员: 'Collapse members',
+  展开成员: 'Expand members',
+  选择整组: 'Select group',
+  取消选择整组: 'Deselect group',
+  '选择（按住 Shift 可连选一段）': 'Select (hold Shift to select a range)',
+  取消全选当前筛选结果: 'Deselect all filtered results',
+  '组成图组失败，请重新扫描素材库后再试':
+    'Could not create the group. Rescan the asset library and try again.',
+  '全选当前筛选结果（{n} 项）；也可以按住鼠标左键在缩略图上滑动连续选择':
+    'Select all {n} filtered result(s). You can also hold the left mouse button and drag across thumbnails.',
+  '查看图组「{name}」': 'View image group “{name}”',
+  '把选中的图片组成一个图组，方便一起查看和插入笔记':
+    'Group the selected images so you can view and insert them together',
+  加入图组: 'Add to group',
+  不加入图组: 'No group',
+  加入已有图组: 'Add to an existing group',
+  选择图组: 'Group',
+  '{name}（{n} 张）': '{name} ({n} images)',
+  '把选中的图片追加到已有图组末尾；原本在别的组里的图片会移过来。':
+    'Append the selected images to an existing group. Images that already belong to another group will be moved here.',
+  '已选 {n} 张图片，将追加到所选图组末尾。':
+    '{n} image(s) selected; they will be appended to the end of the chosen group.',
+  '原本在别的组里的图片会移过来，原图组不足两张时会自动解散。':
+    'Images from other groups will be moved here. A group left with fewer than two images will be dissolved automatically.',
+  '已把 {n} 张图片加入「{name}」': 'Added {n} image(s) to “{name}”',
+  '这些图片已经都在该图组里了': 'These images are already in that group.',
+  '只有图片才能加入图组': 'Only images can be added to an image group.',
+  '还没有图组，先选中两张以上图片组成图组':
+    'No image groups yet. Select at least two images and create a group first.',
+  '把选中的图片加入已有图组，不用重新建组':
+    'Add the selected images to an existing group without creating a new one',
+  '加入图组失败，请重新扫描素材库后再试':
+    'Could not add the images to the group. Rescan the asset library and try again.',
+  // 素材库文件夹
+  文件夹: 'Folder',
+  '{n} 个文件夹': '{n} folders',
+  文件夹详情: 'Folder details',
+  文件夹名称: 'Folder name',
+  所在文件夹: 'Parent folder',
+  子文件夹: 'Subfolders',
+  '{n} 个': '{n}',
+  文件夹备注: 'Folder note',
+  有备注: 'Has a note',
+  文件夹设置: 'Folder settings',
+  '编辑文件夹名称、备注和位置': 'Edit the folder name, note, and location',
+  设为文件夹封面: 'Set as folder cover',
+  在文件夹内上移一位: 'Move up one in folder',
+  在文件夹内下移一位: 'Move down one in folder',
+  '已把这张图设为文件夹封面': 'Set this image as the folder cover',
+  '已在文件夹内上移一位': 'Moved up one position in the folder',
+  '已在文件夹内下移一位': 'Moved down one position in the folder',
+  '调整文件夹内顺序或设置封面：在图片上点右键。':
+    'Reorder or set the cover from the right-click menu on an image.',
+  拖动调整文件夹内顺序: 'Drag to reorder within the folder',
+  '拖动图片右下角的把手可以调整顺序':
+    'Drag the handle at the bottom-right of an image to reorder',
+  '已调整文件夹内顺序': 'Reordered the folder',
+  '在文件夹里拖动图片右下角的把手调整顺序；右键可设为封面。':
+    'Drag the handle at the bottom-right of an image to reorder; right-click to set the cover.',
+  清空筛选条件: 'Clear filters',
+  文件夹内说明: 'Caption in folder',
+  '如：正面 / 红色款 / 64GB（插入整组时作为图片说明）':
+    'e.g. Front / Red / 64GB (used as the caption when inserting the whole folder)',
+  '可选：这个文件夹放什么、用在哪…': 'Optional: what goes in this folder and where it is used…',
+  '这个文件夹放什么、用在哪、主图选哪张…会跟着仓库同步，也能搜到':
+    'What this folder holds, where it is used, which image is the cover… synced with the repository and searchable.',
+  文件夹内图片: 'Images in this folder',
+  移出文件夹: 'Remove from folder',
+  删除文件夹: 'Delete folder',
+  '删除文件夹「{name}」？': 'Delete folder “{name}”?',
+  '删除后，里面的图片和子文件夹会移到上一级；图片本身和笔记里的链接都还在。':
+    'Images and subfolders inside will move up one level. The images and links in your notes stay intact.',
+  '文件夹里的图片和子文件夹会移到上一级；图片本身、备注和笔记里的链接都还在。':
+    'Images and subfolders inside will move up one level. The images, notes, and links in your notes stay intact.',
+  '文件夹已删除，图片和子文件夹已移到上一级':
+    'Folder deleted. Images and subfolders moved up one level.',
+  '已把这张图移出文件夹': 'Removed this image from the folder',
+  管理文件夹: 'Manage folder',
+  新建文件夹: 'New folder',
+  新建子文件夹: 'New subfolder',
+  '文件夹 {n}': 'Folder {n}',
+  '在当前所在的这一层新建一个空文件夹': 'Create an empty folder at the current level',
+  '至少选择一张图片才能新建文件夹': 'Select at least one image to create a folder',
+  '给文件夹起个名字': 'Give the folder a name',
+  '新建文件夹失败，请重新扫描素材库后再试':
+    'Could not create the folder. Rescan the asset library and try again.',
+  '已新建文件夹「{name}」': 'Created folder “{name}”',
+  '把选中的图片放进一个新文件夹，方便一起查看和插入笔记':
+    'Put the selected images into a new folder so you can browse and insert them together',
+  '把选中的图片放进新文件夹；之后还能在里面继续建子文件夹。':
+    'Put the selected images into a new folder. You can add subfolders inside it later.',
+  '先建一个空文件夹，再往里放图片或建子文件夹。':
+    'Create an empty folder, then add images or subfolders to it.',
+  '已选 {n} 张图片；文件夹内顺序按当前列表排列，之后还能拖动调整，第一张是封面。':
+    'Selected {n} images. They keep the current order and can be reordered later; the first image is the cover.',
+  '文件夹可以多层嵌套，建好后点进去还能继续建子文件夹。':
+    'Folders can be nested. Open one to create subfolders inside it.',
+  '新文件夹会建在「{name}」里面。': 'The new folder will be created inside “{name}”.',
+  当前文件夹: 'current folder',
+  移入文件夹: 'Move to folder',
+  '把选中的图片移入已有文件夹，不用重新建':
+    'Move the selected images into an existing folder without creating a new one',
+  '把选中的图片移到已有文件夹末尾；原本在别的文件夹里的图片会移过来。':
+    'Move the selected images to the end of an existing folder. Images from other folders will be moved here.',
+  选择文件夹: 'Choose a folder',
+  '已选 {n} 张图片，将移到所选文件夹末尾。':
+    '{n} image(s) selected; they will be moved to the end of the chosen folder.',
+  '原本在别的文件夹里的图片会移过来，原文件夹本身保留。':
+    'Images from other folders will be moved here; the original folders stay.',
+  '已把 {n} 张图片移入「{name}」': 'Moved {n} image(s) into “{name}”',
+  '这些图片已经都在该文件夹里了': 'These images are already in that folder.',
+  '只有图片才能移入文件夹': 'Only images can be moved into a folder.',
+  '还没有文件夹，先选中图片新建一个': 'No folders yet. Select images and create a folder first.',
+  '移入文件夹失败，请重新扫描素材库后再试':
+    'Could not move the images. Rescan the asset library and try again.',
+  '移动文件夹失败，请稍后再试': 'Could not move the folder. Please try again later.',
+  '已移动文件夹「{name}」': 'Moved folder “{name}”',
+  '按文件夹浏览，文件夹可以多层嵌套': 'Browse by folder; folders can be nested',
+  '全选当前这一层（{n} 张图片）；也可以按住鼠标左键在缩略图上滑动连续选择':
+    'Select all {n} image(s) at this level. You can also drag across thumbnails with the left mouse button.',
+  取消全选当前这一层: 'Deselect this level',
+  返回上一级: 'Go up one level',
+  素材库根目录: 'Asset library root',
+  '{images} 张图片 · {folders} 个子文件夹': '{images} images · {folders} subfolders',
+  '这个文件夹还是空的': 'This folder is empty',
+  '可以选中图片后点「新建文件夹」，或在这里再建一个子文件夹。':
+    'Select images and click “New folder”, or create a subfolder here.',
+  选择整个文件夹: 'Select entire folder',
+  取消选择整个文件夹: 'Deselect entire folder',
+  进入这个文件夹: 'Open this folder',
+  '查看文件夹「{name}」': 'View folder “{name}”',
+  加入文件夹: 'Add to folder',
+  不加入文件夹: 'No folder',
+  '把文件夹移到另一个文件夹下；列表里不会出现它自己和子文件夹':
+    'Move this folder under another folder. It and its subfolders are excluded from the list.',
   当前: 'Current',
   搜索笔记本: 'Search notebooks',
   搜索笔记标题或正文: 'Search note titles or content',
@@ -1975,6 +2163,8 @@ const EN: Record<string, string> = {
   '去掉宽度限制，按原图显示': 'Remove width limit and show at original size',
   预览图片: 'Preview image',
   原始: 'Original',
+  按住左右拖动调整图片宽度: 'Drag left or right to resize the image',
+  拖动调整图片宽度: 'Drag to resize image',
   斜杠命令: 'Slash commands',
   命令: 'Commands',
   引用笔记: 'Link a note',
@@ -2732,6 +2922,67 @@ const EN: Record<string, string> = {
 
   // 文件名
   '未命名-{date}': 'Untitled-{date}',
+
+  // 外链图片转存七牛云
+  转存到七牛云: 'Save to Qiniu Cloud',
+  上传到七牛云: 'Upload to Qiniu Cloud',
+  外链图片转存七牛云: 'Save remote images to Qiniu',
+  把本页所有外链图片转存到七牛云: 'Save all remote images on this page to Qiniu Cloud',
+  '先配置七牛云，再回来转存外链图片': 'Set up Qiniu Cloud first, then save remote images',
+  '云存储开关是关着的，先在设置里打开再转存': 'Qiniu Cloud is turned off. Enable it in Settings first',
+  本页没有第三方图片链接: 'No third-party image links on this page',
+  '正在转存外链图片 {done}/{total}': 'Saving remote images {done}/{total}',
+  '已转存 {n} 张外链图片到七牛云': 'Saved {n} remote image(s) to Qiniu Cloud',
+  '有 {n} 张图片转存失败：{reason}': '{n} image(s) failed to save: {reason}',
+  未知原因: 'Unknown reason',
+  '图片已上传，但笔记里没找到对应链接，请刷新后再试':
+    'Upload succeeded, but the link was not found in this note. Refresh and try again.',
+  '已转存到七牛云，笔记里的链接已替换': 'Saved to Qiniu Cloud; links in the note were updated',
+  '图片已上传到七牛云，但笔记里没找到对应链接，请刷新后再试':
+    'Uploaded to Qiniu Cloud, but the link was not found in this note. Refresh and try again.',
+  '上传后，笔记里的外链图片会换成七牛云地址，不再依赖原网站。':
+    'After saving, remote image links in this note will point to Qiniu Cloud instead of the original website.',
+  '图片会先下载，再上传到七牛云': 'The image will be downloaded, then uploaded to Qiniu Cloud',
+  '原网站以后删图或开启防盗链，也不影响这篇笔记；转存失败时会保留原来的链接。':
+    'If the original site deletes the image or enables hotlink protection later, this note will still work. Failed transfers keep the original link.',
+  归入分类: 'Category',
+  不归类: 'No category',
+  转存外链图片到七牛云: 'Save remote images to Qiniu Cloud',
+  '本页有 {n} 张第三方图片，将逐张下载后上传到七牛云。':
+    'This page has {n} third-party image(s). Each will be downloaded and uploaded to Qiniu Cloud.',
+  上传后可在素材库里按分类管理: 'Manage these uploads by category in the asset library',
+  '不选分类也可以，之后在素材库里批量归类；转存失败的单张会保留原链接。':
+    'You can skip the category and sort them later in the asset library. Failed images keep their original links.',
+  开始转存: 'Start',
+  本页没有外链图片: 'No remote images on this page',
+  '这段笔记里没有需要转存的第三方图片，不用上传。':
+    'There are no third-party images to save in this note, so nothing will be uploaded.',
+  '本页检测到 {n} 张外链图片，逐张下载后会上传到七牛云。请确认数量无误再开始。':
+    'Found {n} remote image(s) on this page. Each will be downloaded and uploaded to Qiniu Cloud. Please confirm the count before starting.',
+  没有检测到需要转存的第三方图片: 'No third-party images to save',
+  '如果刚粘贴了外链图片，等图片加载出来再试一次。':
+    'If you just pasted a remote image, wait for it to load and try again.',
+  '确认转存 {n} 张': 'Save {n} image(s)',
+  '逐张下载后上传到七牛云，笔记里的链接会自动替换。':
+    'Each image will be downloaded and uploaded to Qiniu Cloud, and links in the note will be replaced automatically.',
+  张外链图片待转存: 'remote image(s) to save',
+  '逐张下载后上传，失败的单张保留原链接。':
+    'Uploaded one by one; images that fail keep their original links.',
+  '其中 {n} 张飞书临时图片已过期': '{n} Feishu temporary image(s) have expired',
+  '飞书这类链接通常 1 小时后失效，直接转存会失败。请回到飞书重新复制图片，或先把图片另存到本地再插入。':
+    'Feishu links like these usually expire after about 1 hour, so saving them will fail. Copy the images again from Feishu, or save them locally and insert them again.',
+  '飞书临时图片链接已过期（通常 1 小时内失效）。请回到飞书重新复制图片，或先把图片另存到本地再插入':
+    'The Feishu temporary image link has expired (usually within 1 hour). Copy the images again from Feishu, or save them locally and insert them again.',
+
+  // 笔记排序
+  排序方式: 'Sort order',
+  修改时间: 'Last modified',
+  标题: 'Title',
+  按标题: 'By title',
+  自定义顺序: 'Custom order',
+  拖动笔记调整顺序: 'Drag notes to reorder',
+  移到最前: 'Move to top',
+  移到最后: 'Move to bottom',
 };
 
 function format(text: string, vars?: Record<string, string | number>) {

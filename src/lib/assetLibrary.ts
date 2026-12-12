@@ -206,7 +206,10 @@ export async function scanCloudOnlyAssets(localRels: Iterable<string>): Promise<
       } catch {
         /* 编码坏了就按原样展示 */
       }
-      if (!rel.startsWith('assets/')) continue;
+      // 旧版外链转存的 key 在 remote/ 下，也要能在素材库里看到（只认图片）
+      const isRepoAsset = rel.startsWith('assets/');
+      const isLegacyRemote = rel.startsWith('remote/') && isImageAsset(rel);
+      if (!isRepoAsset && !isLegacyRemote) continue;
       derived.push({ rel, url });
     }
   }

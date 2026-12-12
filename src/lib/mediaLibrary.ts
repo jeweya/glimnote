@@ -10,14 +10,24 @@
  */
 import { ROOT, listFiles, readBinary, readText, removePath, writeBinary, writeText } from './storage';
 import {
+  appendMediaGroupMembers,
   cleanTags,
+  createMediaFolder,
+  createMediaGroup,
+  dissolveMediaGroup,
   ensureMediaIndex,
   getMediaCategories,
   registerCloudAsset,
+  removeFromMediaGroup,
   removeMediaCategories,
+  reorderMediaGroup,
   saveMediaCategories,
+  setGroupCaption,
+  setGroupCover,
   updateAssetMeta,
+  updateMediaGroup,
   type MediaCategory,
+  type MediaGroup,
 } from './assetIndex';
 import {
   ASSETS_CHANGED_EVENT,
@@ -34,7 +44,7 @@ import { mimeOf } from './assets';
 import { loadQiniuConfig, readQiniuConfig, uploadQiniuFile } from './qiniu';
 
 export const MEDIA_CHANGED_EVENT = ASSETS_CHANGED_EVENT;
-export type { MediaCategory };
+export type { MediaCategory, MediaGroup };
 
 export interface MediaItem extends LocalAsset {
   /** 本机仓库（Git）里有这个文件；false 表示已移出仓库 */
@@ -48,6 +58,12 @@ export interface MediaItem extends LocalAsset {
   favorite: boolean;
   addedAt?: string;
   metaAt?: string;
+  /** 所属图组；同一张图最多属于一个组 */
+  groupId?: string;
+  /** 组内顺序，0 是封面 */
+  groupOrder?: number;
+  /** 组内短说明，例如「正面 / 红色款 / 64GB」 */
+  groupCaption?: string;
   /** OCR 文字（没识别过为空） */
   ocr?: string;
   ocrAt?: string;
@@ -56,6 +72,7 @@ export interface MediaItem extends LocalAsset {
 export interface MediaCatalog {
   items: MediaItem[];
   categories: MediaCategory[];
+  groups: MediaGroup[];
 }
 
 /** 一次加载整个素材库；force 会重新对账 assets/ 并全量校对引用 */
@@ -85,6 +102,9 @@ export async function loadMediaCatalog(force = false): Promise<MediaCatalog> {
       favorite: Boolean(extra?.favorite),
       ...(extra?.addedAt ? { addedAt: extra.addedAt } : {}),
       ...(extra?.metaAt ? { metaAt: extra.metaAt } : {}),
+      ...(extra?.groupId ? { groupId: extra.groupId } : {}),
+      ...(typeof extra?.groupOrder === 'number' ? { groupOrder: extra.groupOrder } : {}),
+      ...(extra?.groupCaption ? { groupCaption: extra.groupCaption } : {}),
       ...(record?.text ? { ocr: record.text } : {}),
       ...(record?.at ? { ocrAt: record.at } : {}),
     };
@@ -94,7 +114,7 @@ export async function loadMediaCatalog(force = false): Promise<MediaCatalog> {
     ...local.map((row) => toItem(row, true)),
     ...cloud.map((row) => toItem(row, false)),
   ];
-  return { items, categories: index.categories };
+  return { items, categories: index.categories, groups: index.groups };
 }
 
 /* ---------------- 搜索 / 筛选 ---------------- */
@@ -204,6 +224,7 @@ export function filterMedia(
   items: MediaItem[],
   categories: MediaCategory[],
   filters: MediaFilters,
+  groups: MediaGroup[] = [],
 ): MediaItem[] {
   const parsed = parseMediaQuery(filters.query);
   const catIds = filters.categoryId && filters.categoryId !== 'none'
@@ -214,6 +235,7 @@ export function filterMedia(
   if (filters.kind !== 'all') kinds.push(filters.kind);
   const statuses = [...parsed.statuses];
   if (filters.status !== 'all') statuses.push(filters.status);
+  const groupMap = new Map(groups.map((group) => [group.id, group]));
 
   const scored: { item: MediaItem; score: number }[] = [];
   for (const item of items) {
@@ -247,6 +269,9 @@ export function filterMedia(
     const note = (item.note || '').toLowerCase();
     const ocr = (item.ocr || '').toLowerCase();
     const tags = item.tags.join(' ').toLowerCase();
+    const caption = (item.groupCaption || '').toLowerCase();
+    const group = item.groupId ? groupMap.get(item.groupId) : undefined;
+    const groupText = group ? `${group.name} ${group.note || ''}`.toLowerCase() : '';
     let score = 0;
     let missing = false;
     for (const term of parsed.terms) {
@@ -256,7 +281,9 @@ export function filterMedia(
       const hitNote = note.includes(term);
       const hitOcr = ocr.includes(term);
       const hitTag = tags.includes(term);
-      if (!hitTitle && !hitName && !hitRel && !hitNote && !hitOcr && !hitTag) {
+      const hitCaption = caption.includes(term);
+      const hitGroup = groupText.includes(term);
+      if (!hitTitle && !hitName && !hitRel && !hitNote && !hitOcr && !hitTag && !hitCaption && !hitGroup) {
         missing = true;
         break;
       }
@@ -264,7 +291,9 @@ export function filterMedia(
       else if (hitTitle) score += 7;
       if (hitName) score += 5;
       if (hitTag) score += 4;
+      if (hitCaption) score += 4;
       if (hitNote) score += 3;
+      if (hitGroup) score += 2;
       if (hitOcr) score += 2;
       if (hitRel) score += 1;
     }
@@ -353,6 +382,100 @@ export async function deleteMediaCategory(id: string): Promise<MediaCategory[]> 
 
 export function mediaChanged() {
   window.dispatchEvent(new Event(MEDIA_CHANGED_EVENT));
+}
+
+/* ---------------- 图组 ---------------- */
+
+/** 把选中的图片装进一个新文件夹（图组）；一张图片也能建，没有图片返回 null */
+export async function groupMediaItems(
+  rels: string[],
+  name?: string,
+  parentId?: string | null,
+): Promise<string | null> {
+  const id = await createMediaGroup(rels, name, parentId);
+  if (id) mediaChanged();
+  return id;
+}
+
+/** 新建空文件夹（图组） */
+export async function createFolder(name: string, parentId?: string | null): Promise<string> {
+  const id = await createMediaFolder(name, parentId);
+  mediaChanged();
+  return id;
+}
+
+/** 把文件夹移到另一个文件夹下；parentId 为 null 表示移到根目录 */
+export async function moveMediaGroup(id: string, parentId: string | null): Promise<void> {
+  await updateMediaGroup(id, { parentId });
+  mediaChanged();
+}
+
+/** 把图片追加到已有图组末尾；返回实际加入的数量 */
+export async function addMediaToGroup(id: string, rels: string[]): Promise<number> {
+  const added = await appendMediaGroupMembers(id, rels);
+  if (added) mediaChanged();
+  return added;
+}
+
+export async function renameMediaGroup(id: string, name: string): Promise<void> {
+  await updateMediaGroup(id, { name });
+  mediaChanged();
+}
+
+/** 整组说明：写清这组图是什么、用在哪、主图选哪张 */
+export async function describeMediaGroup(id: string, note: string): Promise<void> {
+  await updateMediaGroup(id, { note });
+  mediaChanged();
+}
+
+/** 改组内短说明（如「正面 / 红色款 / 64GB」） */
+export async function captionMedia(rel: string, caption: string): Promise<void> {
+  await setGroupCaption(rel, caption);
+  mediaChanged();
+}
+
+export async function reorderGroupMedia(id: string, rels: string[]): Promise<void> {
+  await reorderMediaGroup(id, rels);
+  mediaChanged();
+}
+
+/** 设为封面：把这张图挪到组内第一位 */
+export async function coverGroupMedia(id: string, rel: string): Promise<void> {
+  await setGroupCover(id, rel);
+  mediaChanged();
+}
+
+export async function removeMediaFromGroup(rel: string): Promise<void> {
+  await removeFromMediaGroup(rel);
+  mediaChanged();
+}
+
+/** 解散图组：图片本身与笔记链接不受影响 */
+export async function dissolveGroup(id: string): Promise<void> {
+  await dissolveMediaGroup(id);
+  mediaChanged();
+}
+
+/** 组内成员按 groupOrder 排好（第一张即封面） */
+export function groupMembersOf(items: MediaItem[], groupId: string): MediaItem[] {
+  return items
+    .filter((item) => item.groupId === groupId)
+    .sort((a, b) => {
+      const oa = typeof a.groupOrder === 'number' ? a.groupOrder : Number.MAX_SAFE_INTEGER;
+      const ob = typeof b.groupOrder === 'number' ? b.groupOrder : Number.MAX_SAFE_INTEGER;
+      return oa - ob || a.rel.localeCompare(b.rel);
+    });
+}
+
+/** 把整组按顺序插进笔记：每张图一行，组内说明跟一张斜体图注 */
+export function markdownForGroup(members: MediaItem[], notePath: string): string {
+  const lines = members.map((item) => {
+    const md = markdownForMedia(item, notePath);
+    if (!md) return '';
+    if (!item.groupCaption || !item.image) return md;
+    return `${md}\n*${item.groupCaption}*`;
+  });
+  return lines.filter(Boolean).join('\n\n');
 }
 
 /* ---------------- 删除 / 上传 / 插入 ---------------- */

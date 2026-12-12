@@ -17,7 +17,10 @@ export const INDEX_ASSETS_DIR = `${ROOT}/assets`;
 const INDEX_PATH = `${ROOT}/.glimnote/assets-index.json`;
 /** 老版本把表放在本机目录里，第一次读到时搬进同步区 */
 const LEGACY_INDEX_PATH = `${ROOT}/.glimnote/local/assets-index.json`;
-const INDEX_VERSION = 3;
+const INDEX_VERSION = 4;
+const GROUP_NAME_MAX = 60;
+const GROUP_NOTE_MAX = 2000;
+const GROUP_CAPTION_MAX = 20;
 /** 更老版本把「已上传」记录存在 localStorage，读到后搬进表里 */
 const LEGACY_UPLOADED_KEY = 'glimnote.assets.uploaded';
 /** 两次全量对账之间的最短间隔：应用内的增删会直接改表，这里只兜底外部改动 */
@@ -32,6 +35,22 @@ export interface MediaCategory {
   id: string;
   name: string;
   parentId?: string;
+  updatedAt: string;
+}
+
+/**
+ * 图组：同一对象的一组关联图片（不同角度、颜色、规格等）。
+ * 同时充当素材库里的「文件夹」：靠 parentId 组成多级目录，可以装图片和子文件夹。
+ * 只是素材之间的关联关系，不复制文件、不改文件名，也不影响笔记里的链接。
+ */
+export interface MediaGroup {
+  id: string;
+  name: string;
+  /** 上级文件夹；为空表示在素材库根目录 */
+  parentId?: string;
+  /** 整组说明，例如这组图是什么、用在哪、主图选哪张 */
+  note?: string;
+  createdAt: string;
   updatedAt: string;
 }
 
@@ -58,6 +77,12 @@ export interface AssetEntry {
   addedAt?: string;
   /** 附加信息最后一次改动时间，多设备合并时用它判断谁更新 */
   metaAt?: string;
+  /** ---------- 图组（v4 起，一张图最多属于一个组） ---------- */
+  groupId?: string;
+  /** 组内顺序；第一张就是封面 */
+  groupOrder?: number;
+  /** 组内短说明，例如「正面 / 红色款 / 64GB」 */
+  groupCaption?: string;
 }
 
 interface StoredEntry {
@@ -74,6 +99,9 @@ interface StoredEntry {
   favorite?: boolean;
   addedAt?: string;
   metaAt?: string;
+  groupId?: string;
+  groupOrder?: number;
+  groupCaption?: string;
 }
 
 interface IndexFile {
@@ -81,6 +109,7 @@ interface IndexFile {
   updatedAt: string;
   assets: Record<string, StoredEntry>;
   categories: MediaCategory[];
+  groups: MediaGroup[];
 }
 
 let cache: Map<string, AssetEntry> | null = null;
@@ -109,6 +138,9 @@ function toEntry(rel: string, stored: StoredEntry, local: boolean): AssetEntry {
     ...(stored.favorite ? { favorite: true } : {}),
     ...(stored.addedAt ? { addedAt: stored.addedAt } : {}),
     ...(stored.metaAt ? { metaAt: stored.metaAt } : {}),
+    ...(stored.groupId ? { groupId: stored.groupId } : {}),
+    ...(typeof stored.groupOrder === 'number' ? { groupOrder: stored.groupOrder } : {}),
+    ...(stored.groupCaption ? { groupCaption: stored.groupCaption } : {}),
   };
 }
 
@@ -154,6 +186,101 @@ function cleanCategories(list: unknown): MediaCategory[] {
   return out.map((item) => (item.parentId && !ids.has(item.parentId) ? { ...item, parentId: undefined } : item));
 }
 
+export function cleanGroupCaption(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.trim().slice(0, GROUP_CAPTION_MAX);
+  return text || undefined;
+}
+
+function cleanGroups(list: unknown): MediaGroup[] {
+  if (!Array.isArray(list)) return [];
+  const out: MediaGroup[] = [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<MediaGroup>;
+    const id = typeof item.id === 'string' ? item.id.trim().slice(0, 80) : '';
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, GROUP_NAME_MAX) : '';
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const note = typeof item.note === 'string' ? item.note.trim().slice(0, GROUP_NOTE_MAX) : '';
+    const parentId =
+      typeof item.parentId === 'string' ? item.parentId.trim().slice(0, 80) : '';
+    const now = new Date().toISOString();
+    out.push({
+      id,
+      name,
+      ...(parentId && parentId !== id ? { parentId } : {}),
+      ...(note ? { note } : {}),
+      createdAt: typeof item.createdAt === 'string' && item.createdAt ? item.createdAt : now,
+      updatedAt: typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : now,
+    });
+  }
+  // 父级不存在或指成环时退回根目录，避免文件夹树里出现永远进不去的孤儿
+  const byId = new Map(out.map((item) => [item.id, item]));
+  for (const item of out) {
+    if (!item.parentId) continue;
+    if (!byId.has(item.parentId)) {
+      delete item.parentId;
+      continue;
+    }
+    const seen = new Set([item.id]);
+    let parent: string | undefined = item.parentId;
+    while (parent) {
+      if (seen.has(parent)) {
+        delete item.parentId;
+        break;
+      }
+      seen.add(parent);
+      parent = byId.get(parent)?.parentId;
+    }
+  }
+  return out;
+}
+
+/**
+ * 清理图组关系：成员指向不存在的组时把归属摘掉；
+ * 组内序号重排成 0..n-1，第一张就是封面。多设备合并后也靠它兜底。
+ * 组本身就是文件夹，允许为空或只放一张图，不再按成员数自动解散。
+ */
+function normalizeGroups(
+  assets: Record<string, StoredEntry>,
+  groups: MediaGroup[],
+): { groups: MediaGroup[]; changed: boolean; touched: string[] } {
+  const touched = new Set<string>();
+  const byId = new Map(groups.map((group) => [group.id, group]));
+  for (const [rel, entry] of Object.entries(assets)) {
+    if (entry.groupId && !byId.has(entry.groupId)) {
+      delete entry.groupId;
+      delete entry.groupOrder;
+      delete entry.groupCaption;
+      touched.add(rel);
+    }
+  }
+
+  const members = new Map<string, { rel: string; order: number }[]>();
+  for (const [rel, entry] of Object.entries(assets)) {
+    if (!entry.groupId) continue;
+    const list = members.get(entry.groupId) || [];
+    list.push({ rel, order: typeof entry.groupOrder === 'number' ? entry.groupOrder : Number.MAX_SAFE_INTEGER });
+    members.set(entry.groupId, list);
+  }
+
+  for (const group of groups) {
+    const list = members.get(group.id) || [];
+    list.sort((a, b) => a.order - b.order || a.rel.localeCompare(b.rel));
+    list.forEach((row, index) => {
+      const entry = assets[row.rel];
+      if (!entry) return;
+      if (entry.groupOrder !== index) {
+        entry.groupOrder = index;
+        touched.add(row.rel);
+      }
+    });
+  }
+  return { groups, changed: touched.size > 0, touched: [...touched] };
+}
+
 /** 老版本存在 localStorage 里的上传记录：搬进登记表后就地删掉 */
 function takeLegacyUploaded(): Record<string, { url: string; at?: string; size?: number }> {
   try {
@@ -178,11 +305,19 @@ function takeLegacyUploaded(): Record<string, { url: string; at?: string; size?:
 
 async function parseIndex(
   text: string,
-): Promise<{ assets: Record<string, StoredEntry>; categories: MediaCategory[] } | null> {
+): Promise<{
+  assets: Record<string, StoredEntry>;
+  categories: MediaCategory[];
+  groups: MediaGroup[];
+} | null> {
   try {
     const parsed = JSON.parse(text) as Partial<IndexFile> | null;
     if (parsed && typeof parsed === 'object' && parsed.assets && typeof parsed.assets === 'object') {
-      return { assets: parsed.assets, categories: cleanCategories(parsed.categories) };
+      return {
+        assets: parsed.assets,
+        categories: cleanCategories(parsed.categories),
+        groups: cleanGroups(parsed.groups),
+      };
     }
   } catch {
     /* 表不存在或坏掉：交给调用方从空白开始 */
@@ -192,9 +327,15 @@ async function parseIndex(
 
 /** 分类表：和资源记录存在同一个 JSON 里，同步、合并都走同一条通道 */
 let categoryCache: MediaCategory[] | null = null;
+/** 图组表：同样随 assets-index.json 同步 */
+let groupCache: MediaGroup[] | null = null;
 
 async function readIndex(): Promise<IndexFile> {
-  let parsed: { assets: Record<string, StoredEntry>; categories: MediaCategory[] } | null = null;
+  let parsed: {
+    assets: Record<string, StoredEntry>;
+    categories: MediaCategory[];
+    groups: MediaGroup[];
+  } | null = null;
   try {
     parsed = await parseIndex(await readText(INDEX_PATH));
   } catch {
@@ -213,9 +354,11 @@ async function readIndex(): Promise<IndexFile> {
     updatedAt: '',
     assets: parsed?.assets || {},
     categories: parsed?.categories || [],
+    groups: parsed?.groups || [],
   };
   // 第一次读到表时把分类装进缓存；之后分类由 saveMediaCategories 主动维护
   if (categoryCache === null) categoryCache = index.categories;
+  if (groupCache === null) groupCache = index.groups;
 
   const legacy = takeLegacyUploaded();
   for (const [rel, value] of Object.entries(legacy)) {
@@ -234,6 +377,7 @@ function writeIndex(index: IndexFile): Promise<void> {
   index.v = INDEX_VERSION;
   index.updatedAt = new Date().toISOString();
   index.categories = categoryCache || index.categories || [];
+  index.groups = groupCache || index.groups || [];
   const body = JSON.stringify(index);
   writeChain = writeChain
     .catch(() => {
@@ -267,15 +411,20 @@ function enqueue<T>(task: () => Promise<T>): Promise<T> {
 }
 
 async function runMutate(
-  fn: (assets: Record<string, StoredEntry>) => string[] | null,
+  fn: (assets: Record<string, StoredEntry>, groups: MediaGroup[]) => string[] | null,
   localHint?: boolean,
 ): Promise<void> {
   const index = await readIndex();
-  const touched = fn(index.assets);
-  if (!touched) return;
+  const result = fn(index.assets, index.groups);
+  // 顺手整理文件夹关系（成员排序、无效的上级指针）
+  const normalized = normalizeGroups(index.assets, index.groups);
+  index.groups = normalized.groups;
+  if (groupCache !== null) groupCache = [...normalized.groups];
+  // null = 没变化；[] = 强制落盘（例如只改了分类/图组表）
+  if (result === null && !normalized.changed) return;
   await writeIndex(index);
   if (!cache) return;
-  for (const rel of touched) {
+  for (const rel of new Set([...(result || []), ...normalized.touched])) {
     const stored = index.assets[rel];
     if (!stored) {
       cache.delete(rel);
@@ -288,7 +437,7 @@ async function runMutate(
 
 /** 读改写一条记录；fn 返回 null 表示没变化，不落盘 */
 function mutate(
-  fn: (assets: Record<string, StoredEntry>) => string[] | null,
+  fn: (assets: Record<string, StoredEntry>, groups: MediaGroup[]) => string[] | null,
   localHint?: boolean,
 ): Promise<void> {
   return enqueue(() => runMutate(fn, localHint));
@@ -322,27 +471,38 @@ export async function ensureAssetIndex(force = false): Promise<AssetEntry[]> {
 export interface MediaIndex {
   assets: AssetEntry[];
   categories: MediaCategory[];
+  groups: MediaGroup[];
 }
 
 /**
- * 素材库用的完整索引：资源记录 + 分类树。
- * 资源由 ensureAssetIndex 对账；分类只在本会话第一次打开时读一次。
+ * 素材库用的完整索引：资源记录 + 分类树 + 图组。
+ * 资源由 ensureAssetIndex 对账；分类和图组只在本会话第一次打开时读一次。
  */
 export async function ensureMediaIndex(force = false): Promise<MediaIndex> {
   const assets = await ensureAssetIndex(force);
-  if (categoryCache === null) {
+  if (categoryCache === null || groupCache === null) {
     await enqueue(async () => {
-      if (categoryCache !== null) return;
+      if (categoryCache !== null && groupCache !== null) return;
       const index = await readIndex();
-      categoryCache = index.categories;
+      if (categoryCache === null) categoryCache = index.categories;
+      if (groupCache === null) groupCache = index.groups;
     });
   }
-  return { assets, categories: [...(categoryCache || [])] };
+  return {
+    assets,
+    categories: [...(categoryCache || [])],
+    groups: [...(groupCache || [])],
+  };
 }
 
 export async function getMediaCategories(): Promise<MediaCategory[]> {
   const { categories } = await ensureMediaIndex();
   return categories;
+}
+
+export async function getMediaGroups(): Promise<MediaGroup[]> {
+  const { groups } = await ensureMediaIndex();
+  return groups;
 }
 
 export interface MediaMetaPatch {
@@ -417,6 +577,347 @@ export async function removeMediaCategories(ids: string[]): Promise<void> {
   });
 }
 
+const IMAGE_REL_RE = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i;
+
+function isImageRel(rel: string): boolean {
+  return IMAGE_REL_RE.test(rel);
+}
+
+function makeGroupId(): string {
+  return `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+}
+
+/** 图组成员只收图片，去重，不限制数量 */
+function pickGroupMembers(rels: string[]): string[] {
+  const out: string[] = [];
+  for (const rel of rels) {
+    if (typeof rel !== 'string' || !rel || !isImageRel(rel) || out.includes(rel)) continue;
+    out.push(rel);
+  }
+  return out;
+}
+
+/** 上级文件夹必须真实存在；指到自己或空值都按根目录处理 */
+function resolveGroupParent(
+  groups: MediaGroup[],
+  parentId: string | null | undefined,
+  selfId?: string,
+): string | undefined {
+  const id = typeof parentId === 'string' ? parentId.trim().slice(0, 80) : '';
+  if (!id || id === selfId) return undefined;
+  return groups.some((group) => group.id === id) ? id : undefined;
+}
+
+/** 把 groupId 挂到 ancestorId 下面会不会形成环（groupId 是不是 ancestorId 的后代） */
+function isDescendantGroup(groups: MediaGroup[], groupId: string, ancestorId: string): boolean {
+  const byId = new Map(groups.map((group) => [group.id, group]));
+  const seen = new Set<string>([groupId]);
+  let parent = byId.get(groupId)?.parentId;
+  while (parent) {
+    if (parent === ancestorId) return true;
+    if (seen.has(parent)) return false;
+    seen.add(parent);
+    parent = byId.get(parent)?.parentId;
+  }
+  return false;
+}
+
+/**
+ * 把几张图片装进一个新文件夹（图组），返回组 id。
+ * 文件夹允许只放一张图；同一张图只能属于一个组，原来在别处的会先被摘出来。
+ */
+export async function createMediaGroup(
+  rels: string[],
+  name?: string,
+  parentId?: string | null,
+): Promise<string | null> {
+  const entries = await ensureAssetIndex();
+  // 用 ensureAssetIndex 的返回值判断成员是否存在，不依赖会话缓存是否已经装好
+  const existing = new Set(entries.map((entry) => entry.rel));
+  const members = pickGroupMembers(rels).filter((rel) => existing.has(rel));
+  if (!members.length) return null;
+  const id = makeGroupId();
+  await mutate((assets, groups) => {
+    const now = new Date().toISOString();
+    const groupName =
+      (name || '').trim().slice(0, GROUP_NAME_MAX) || `文件夹 ${groups.length + 1}`;
+    const parent = resolveGroupParent(groups, parentId);
+    groups.push({ id, name: groupName, ...(parent ? { parentId: parent } : {}), createdAt: now, updatedAt: now });
+    const touched: string[] = [];
+    members.forEach((rel, index) => {
+      const entry = assets[rel];
+      if (!entry) return;
+      entry.groupId = id;
+      entry.groupOrder = index;
+      entry.metaAt = now;
+      assets[rel] = entry;
+      touched.push(rel);
+    });
+    return touched;
+  });
+  return id;
+}
+
+/** 新建一个空文件夹（图组）；parentId 为空表示建在根目录 */
+export async function createMediaFolder(
+  name: string,
+  parentId?: string | null,
+): Promise<string> {
+  const id = makeGroupId();
+  await mutate((_assets, groups) => {
+    const now = new Date().toISOString();
+    const folderName =
+      (name || '').trim().slice(0, GROUP_NAME_MAX) || `文件夹 ${groups.length + 1}`;
+    const parent = resolveGroupParent(groups, parentId);
+    groups.push({ id, name: folderName, ...(parent ? { parentId: parent } : {}), createdAt: now, updatedAt: now });
+    return [];
+  });
+  return id;
+}
+
+/**
+ * 把图片追加到已有图组末尾，返回实际加入的数量。
+ * 已经在目标组里的跳过；原来在别的组里的会移过来（一张图只属于一个组）。
+ */
+export async function appendMediaGroupMembers(id: string, rels: string[]): Promise<number> {
+  const entries = await ensureAssetIndex();
+  const existing = new Set(entries.map((entry) => entry.rel));
+  const members = pickGroupMembers(rels).filter((rel) => existing.has(rel));
+  if (!members.length) return 0;
+  let added = 0;
+  await mutate((assets, groups) => {
+    const group = groups.find((item) => item.id === id);
+    if (!group) return null;
+    let maxOrder = -1;
+    for (const entry of Object.values(assets)) {
+      if (entry.groupId !== id) continue;
+      const order = typeof entry.groupOrder === 'number' ? entry.groupOrder : 0;
+      if (order > maxOrder) maxOrder = order;
+    }
+    const now = new Date().toISOString();
+    const touched: string[] = [];
+    for (const rel of members) {
+      const entry = assets[rel];
+      if (!entry || entry.groupId === id) continue;
+      entry.groupId = id;
+      entry.groupOrder = maxOrder + 1;
+      maxOrder += 1;
+      // 从别的组挪过来时，原来的组内说明已经不对应当前语境
+      delete entry.groupCaption;
+      entry.metaAt = now;
+      assets[rel] = entry;
+      touched.push(rel);
+      added += 1;
+    }
+    if (!touched.length) return null;
+    group.updatedAt = now;
+    return touched;
+  });
+  return added;
+}
+
+export interface MediaGroupPatch {
+  name?: string;
+  /** null 表示清空说明 */
+  note?: string | null;
+  /** 目标上级文件夹；null 表示移到根目录。不能移到自己或自己的子文件夹里。 */
+  parentId?: string | null;
+}
+
+/** 改文件夹名 / 说明 / 上级文件夹 */
+export async function updateMediaGroup(id: string, patch: MediaGroupPatch): Promise<void> {
+  await mutate((_assets, groups) => {
+    const group = groups.find((item) => item.id === id);
+    if (!group) return null;
+    let changed = false;
+    if (patch.name !== undefined) {
+      const name = patch.name.trim().slice(0, GROUP_NAME_MAX);
+      if (name && name !== group.name) {
+        group.name = name;
+        changed = true;
+      }
+    }
+    if (patch.note !== undefined) {
+      const note = (patch.note || '').trim().slice(0, GROUP_NOTE_MAX);
+      const prev = group.note || '';
+      if (note !== prev) {
+        if (note) group.note = note;
+        else delete group.note;
+        changed = true;
+      }
+    }
+    if (patch.parentId !== undefined) {
+      const parent = resolveGroupParent(groups, patch.parentId, id);
+      // 移进自己的子文件夹会把这一支从树上剪断，直接忽略
+      const invalid = parent ? isDescendantGroup(groups, parent, id) : false;
+      const prev = group.parentId || '';
+      if (!invalid && (parent || '') !== prev) {
+        if (parent) group.parentId = parent;
+        else delete group.parentId;
+        changed = true;
+      }
+    }
+    if (!changed) return null;
+    group.updatedAt = new Date().toISOString();
+    return [];
+  });
+}
+
+/** 改组内短说明（如「正面 / 红色款 / 64GB」）；清空传空串 */
+export async function setGroupCaption(rel: string, caption: string): Promise<void> {
+  const text = cleanGroupCaption(caption);
+  await mutate((assets) => {
+    const entry = assets[rel];
+    if (!entry || !entry.groupId) return null;
+    if (text === entry.groupCaption) return null;
+    if (text) entry.groupCaption = text;
+    else delete entry.groupCaption;
+    entry.metaAt = new Date().toISOString();
+    assets[rel] = entry;
+    return [rel];
+  });
+}
+
+/** 按给定顺序重排组内成员；第一张就是封面 */
+export async function reorderMediaGroup(id: string, rels: string[]): Promise<void> {
+  await mutate((assets, groups) => {
+    const group = groups.find((item) => item.id === id);
+    if (!group) return null;
+    const order: string[] = [];
+    const current = new Set<string>();
+    for (const [rel, entry] of Object.entries(assets)) {
+      if (entry.groupId === id) current.add(rel);
+    }
+    for (const rel of rels) {
+      if (current.has(rel) && !order.includes(rel)) order.push(rel);
+    }
+    for (const rel of current) {
+      if (!order.includes(rel)) order.push(rel);
+    }
+    const now = new Date().toISOString();
+    const touched: string[] = [];
+    order.forEach((rel, index) => {
+      const entry = assets[rel];
+      if (!entry) return;
+      if (entry.groupOrder === index) return;
+      entry.groupOrder = index;
+      entry.metaAt = now;
+      assets[rel] = entry;
+      touched.push(rel);
+    });
+    if (!touched.length) return null;
+    group.updatedAt = now;
+    return touched;
+  });
+}
+
+/** 设为封面：把这张图挪到组内第一位 */
+export async function setGroupCover(id: string, rel: string): Promise<void> {
+  await mutate((assets, groups) => {
+    const group = groups.find((item) => item.id === id);
+    if (!group) return null;
+    const rows: { rel: string; order: number }[] = [];
+    for (const [key, entry] of Object.entries(assets)) {
+      if (entry.groupId !== id) continue;
+      rows.push({ rel: key, order: typeof entry.groupOrder === 'number' ? entry.groupOrder : Number.MAX_SAFE_INTEGER });
+    }
+    if (!rows.some((row) => row.rel === rel)) return null;
+    rows.sort((a, b) => a.order - b.order || a.rel.localeCompare(b.rel));
+    const order = [rel, ...rows.map((row) => row.rel).filter((item) => item !== rel)];
+    const now = new Date().toISOString();
+    const touched: string[] = [];
+    order.forEach((key, index) => {
+      const entry = assets[key];
+      if (!entry) return;
+      if (entry.groupOrder === index) return;
+      entry.groupOrder = index;
+      entry.metaAt = now;
+      assets[key] = entry;
+      touched.push(key);
+    });
+    if (!touched.length) return null;
+    group.updatedAt = now;
+    return touched;
+  });
+}
+
+/** 把一张图移出文件夹；文件夹保留，可以暂时是空的 */
+export async function removeFromMediaGroup(rel: string): Promise<void> {
+  await mutate((assets) => {
+    const entry = assets[rel];
+    if (!entry || !entry.groupId) return null;
+    delete entry.groupId;
+    delete entry.groupOrder;
+    delete entry.groupCaption;
+    entry.metaAt = new Date().toISOString();
+    assets[rel] = entry;
+    return [rel];
+  });
+}
+
+/**
+ * 删除文件夹（图组）：里面的图片和子文件夹移到它的上一级；
+ * 根目录的文件夹删除后，图片回到未分组，子文件夹回到根目录。
+ * 图片本身和笔记里的链接都不受影响。
+ */
+export async function dissolveMediaGroup(id: string): Promise<void> {
+  await mutate((assets, groups) => {
+    const index = groups.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+    const group = groups[index];
+    const parent = resolveGroupParent(groups, group.parentId);
+    const now = new Date().toISOString();
+    const touched: string[] = [];
+
+    // 子文件夹挂到上一级，保持整棵子树完整
+    for (const child of groups) {
+      if (child.parentId !== id) continue;
+      if (parent) child.parentId = parent;
+      else delete child.parentId;
+      child.updatedAt = now;
+    }
+
+    let maxOrder = -1;
+    if (parent) {
+      for (const entry of Object.values(assets)) {
+        if (entry.groupId !== parent) continue;
+        const order = typeof entry.groupOrder === 'number' ? entry.groupOrder : 0;
+        if (order > maxOrder) maxOrder = order;
+      }
+      const parentGroup = groups.find((item) => item.id === parent);
+      if (parentGroup) parentGroup.updatedAt = now;
+    }
+
+    const members: { rel: string; order: number }[] = [];
+    for (const [rel, entry] of Object.entries(assets)) {
+      if (entry.groupId !== id) continue;
+      members.push({
+        rel,
+        order: typeof entry.groupOrder === 'number' ? entry.groupOrder : Number.MAX_SAFE_INTEGER,
+      });
+    }
+    members.sort((a, b) => a.order - b.order || a.rel.localeCompare(b.rel));
+
+    groups.splice(index, 1);
+    for (const [memberIndex, member] of members.entries()) {
+      const entry = assets[member.rel];
+      if (!entry) continue;
+      if (parent) {
+        entry.groupId = parent;
+        entry.groupOrder = maxOrder + 1 + memberIndex;
+      } else {
+        delete entry.groupId;
+        delete entry.groupOrder;
+        delete entry.groupCaption;
+      }
+      entry.metaAt = now;
+      assets[member.rel] = entry;
+      touched.push(member.rel);
+    }
+    return touched;
+  });
+}
+
 async function reconcile(): Promise<AssetEntry[]> {
   const index = await readIndex();
   const files = await listFiles(INDEX_ASSETS_DIR);
@@ -461,6 +962,12 @@ async function reconcile(): Promise<AssetEntry[]> {
     changed = true;
   }
 
+  // 文件增删后成员可能不足两张：顺手整理图组
+  const normalized = normalizeGroups(index.assets, index.groups);
+  index.groups = normalized.groups;
+  groupCache = [...normalized.groups];
+  if (normalized.changed) changed = true;
+
   if (changed || !index.updatedAt) {
     try {
       await writeIndex(index);
@@ -488,8 +995,14 @@ export async function upsertAssetEntry(rel: string, size: number) {
 /**
  * 直接上传到七牛云、本机不留文件的资源：登记成「只在云端」。
  * localHint 必须是 false，否则本次会话的缓存会把它当成有本地副本。
+ * categoryId 传 null 表示明确不归类；省略则不动原有分类（用于重复转存同一张图）。
  */
-export async function registerCloudAsset(rel: string, url: string, size?: number) {
+export async function registerCloudAsset(
+  rel: string,
+  url: string,
+  size?: number,
+  categoryId?: string | null,
+) {
   await mutate((assets) => {
     const entry = assets[rel] || {};
     entry.uploaded = url;
@@ -497,6 +1010,11 @@ export async function registerCloudAsset(rel: string, url: string, size?: number
     if (size && size > 0) entry.size = size;
     if (!entry.addedAt) entry.addedAt = entry.uploadedAt;
     delete entry.forgottenAt;
+    if (categoryId !== undefined) {
+      if (categoryId) entry.categoryId = categoryId;
+      else delete entry.categoryId;
+      entry.metaAt = entry.uploadedAt;
+    }
     assets[rel] = entry;
     return [rel];
   }, false);
@@ -602,6 +1120,7 @@ export async function replaceAllRefs(computed: Map<string, AssetRefs>) {
 export function invalidateAssetIndex() {
   cache = null;
   categoryCache = null;
+  groupCache = null;
   lastReconcile = 0;
 }
 
@@ -650,6 +1169,10 @@ export function mergeAssetsIndexJson(ours: string, theirs: string): string | nul
       if (meta.note) entry.note = meta.note;
       if (meta.categoryId) entry.categoryId = meta.categoryId;
       if (meta.favorite) entry.favorite = true;
+      // 图组归属跟着素材信息一起走：较新的一次操作说了算
+      if (meta.groupId) entry.groupId = meta.groupId;
+      if (typeof meta.groupOrder === 'number') entry.groupOrder = meta.groupOrder;
+      if (meta.groupCaption) entry.groupCaption = meta.groupCaption;
       const added = [x.addedAt, y.addedAt].filter(Boolean).sort();
       if (added[0]) entry.addedAt = added[0];
       if (meta.metaAt) entry.metaAt = meta.metaAt;
@@ -671,7 +1194,23 @@ export function mergeAssetsIndexJson(ours: string, theirs: string): string | nul
     }
     categories.push(...byId.values());
 
-    const merged: IndexFile = { v: INDEX_VERSION, updatedAt: new Date().toISOString(), assets, categories };
+    // 图组按 id 合并，更新时间较新的一份说了算
+    const groupsById = new Map<string, MediaGroup>();
+    for (const item of [...cleanGroups(a.groups), ...cleanGroups(b.groups)]) {
+      const prev = groupsById.get(item.id);
+      if (!prev || (Date.parse(item.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+        groupsById.set(item.id, item);
+      }
+    }
+    const normalized = normalizeGroups(assets, [...groupsById.values()]);
+
+    const merged: IndexFile = {
+      v: INDEX_VERSION,
+      updatedAt: new Date().toISOString(),
+      assets,
+      categories,
+      groups: normalized.groups,
+    };
     return JSON.stringify(merged);
   } catch {
     return null;

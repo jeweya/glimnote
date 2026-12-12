@@ -24,6 +24,19 @@ export function sortNotes(notes: Note[]) {
   });
 }
 
+/** 按标题排序：置顶仍然优先，标题按中文 / 英文升序，空标题放到最后，同名再按更新时间 */
+export function sortNotesByTitle(notes: Note[]) {
+  return [...notes].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const ta = (a.title || '').trim();
+    const tb = (b.title || '').trim();
+    if (!ta !== !tb) return ta ? -1 : 1;
+    const byTitle = ta.localeCompare(tb, 'zh-Hans-CN', { numeric: true });
+    if (byTitle) return byTitle;
+    return +new Date(b.updated) - +new Date(a.updated);
+  });
+}
+
 /** 首页不是笔记列表：中栏 / 右栏由 HomePage 整块接管 */
 export function isHomeView(view: View) {
   return view.type === 'smart' && view.value === 'home';

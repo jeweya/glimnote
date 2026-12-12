@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -16,6 +23,8 @@ import {
 } from 'lucide-react';
 import { Editor as TiptapEditor } from '@tiptap/core';
 import { TextSelection } from '@tiptap/pm/state';
+import type { Node as PMNode } from '@tiptap/pm/model';
+import type { EditorView } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import { Markdown } from '@tiptap/markdown';
 import { FontSize, Color, BackgroundColor } from '@tiptap/extension-text-style';
@@ -88,6 +97,55 @@ interface SuggestState {
   top: number;
   items: SuggestItem[];
   index: number;
+}
+
+interface ImageHit {
+  pos: number;
+  node: PMNode;
+}
+
+/** 从 <img> DOM 反查它是文档里的哪个图片节点；NodeView 的 DOM 不参与解析，只能按位置找 */
+function imageHitAtDom(view: EditorView, img: HTMLImageElement): ImageHit | null {
+  let pos = -1;
+  try {
+    pos = view.posAtDOM(img, 0);
+  } catch {
+    return null;
+  }
+  for (const at of [pos, pos - 1]) {
+    if (at < 0) continue;
+    const node = view.state.doc.nodeAt(at);
+    if (node?.type.name === 'image') return { pos: at, node };
+  }
+  return null;
+}
+
+/**
+ * 按鼠标坐标找图片节点。
+ *
+ * 块级图片只占自身宽度，右侧同一行的留白是编辑区背景：此时 posAtCoords 会就近
+ * 落到相邻段落里，右键就认不出图片了（左侧点在图上的才正常）。所以先做 DOM
+ * 命中测试，再用图片矩形兜底，把同一行右侧的留白也算到这张图上。
+ */
+function imageHitAtPoint(view: EditorView, x: number, y: number): ImageHit | null {
+  for (const el of document.elementsFromPoint(x, y)) {
+    if (el instanceof HTMLImageElement && view.dom.contains(el)) {
+      const hit = imageHitAtDom(view, el);
+      if (hit) return hit;
+    }
+  }
+  const box = view.dom.getBoundingClientRect();
+  if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
+  let best: { img: HTMLImageElement; area: number } | null = null;
+  for (const img of Array.from(view.dom.querySelectorAll('img'))) {
+    const rect = img.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    // 块级图片不会和文字并排：同一行右侧的留白归这张图
+    if (y < rect.top || y > rect.bottom || x < rect.left) continue;
+    const area = rect.width * rect.height;
+    if (!best || area > best.area) best = { img, area };
+  }
+  return best ? imageHitAtDom(view, best.img) : null;
 }
 
 /** 把光标所在行滚到编辑区正中 */
@@ -307,6 +365,18 @@ export function RichEditor({
     width: number;
     /** 网络图片没加载出来：工具条上多一个「重新加载」 */
     broken: boolean;
+    /** 图片右缘拖拽手柄的位置（相对 rich-host），跟着图片宽度实时移动 */
+    gripLeft: number;
+    gripTop: number;
+  } | null>(null);
+  /** 正在拖拽图片宽度的现场数据；松手才把最终宽度写回文档 */
+  const imageDragRef = useRef<{
+    pos: number;
+    startX: number;
+    startWidth: number;
+    maxWidth: number;
+    width: number;
+    img: HTMLImageElement;
   } | null>(null);
   /** 点中链接后浮出的查看 / 编辑条：可直接打开、复制、改地址或去掉链接 */
   const [linkPop, setLinkPop] = useState<{
@@ -377,15 +447,22 @@ export function RichEditor({
     const top = Math.max(4, rect.top - box.top - 32);
     const width = Math.round(rect.width);
     const broken = nodeDom.classList.contains('glimnote-img-broken');
+    // 拖拽手柄贴在图片右缘、可视区域的中部：图片比编辑区高时也抓得到
+    const gripLeft = Math.max(2, Math.min(rect.right - box.left - 8, box.width - 18));
+    const visibleTop = Math.max(rect.top - box.top, 0);
+    const visibleBottom = Math.min(rect.bottom - box.top, box.height);
+    const gripTop = Math.max(2, Math.min(Math.round((visibleTop + visibleBottom) / 2) - 8, box.height - 18));
     setImageBar((prev) =>
       prev &&
       prev.pos === pos &&
       prev.left === left &&
       prev.top === top &&
       prev.width === width &&
-      prev.broken === broken
+      prev.broken === broken &&
+      prev.gripLeft === gripLeft &&
+      prev.gripTop === gripTop
         ? prev
-        : { pos, left, top, width, broken },
+        : { pos, left, top, width, broken, gripLeft, gripTop },
     );
   }
 
@@ -405,6 +482,26 @@ export function RichEditor({
     if (found < 0) setImageBar(null);
     else placeImageBar(found);
   }
+
+  /** 宽度条 / 右缘手柄浮在图片上：右键命中它们时仍按「点了这张图」弹菜单 */
+  const onImageChromeMenu = (event: ReactMouseEvent<HTMLElement>) => {
+    const editor = editorRef.current;
+    if (!editor || !imageBar) return;
+    const node = editor.state.doc.nodeAt(imageBar.pos);
+    if (!node || node.type.name !== 'image') return;
+    event.preventDefault();
+    event.stopPropagation();
+    window.dispatchEvent(
+      new CustomEvent('glimnote:editor-menu', {
+        detail: {
+          x: event.clientX,
+          y: event.clientY,
+          rich: true,
+          image: { src: String(node.attrs.src || ''), alt: String(node.attrs.alt || '') },
+        },
+      }),
+    );
+  };
 
   /**
    * 点中链接：光标已经落在链接文字里（TipTap 关闭了 openOnClick），
@@ -526,6 +623,117 @@ export function RichEditor({
     setImageBar(null);
   };
 
+  /** 捏住图片右缘的手柄开始拖动：拖的时候只改 DOM，松手才写回 alt */
+  const startImageResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const bar = imageBar;
+    const editor = editorRef.current;
+    if (!bar || !editor) return;
+    const el = editor.view.nodeDOM(bar.pos);
+    if (!(el instanceof HTMLImageElement)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const width = Math.round(el.getBoundingClientRect().width);
+    // 上限按图片所在的正文栏宽来，拖得再远也显示不下
+    const container = el.parentElement?.clientWidth || wrapRef.current?.clientWidth || width;
+    imageDragRef.current = {
+      pos: bar.pos,
+      startX: event.clientX,
+      startWidth: width,
+      maxWidth: Math.min(4000, Math.max(80, Math.round(container))),
+      width,
+      img: el,
+    };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+
+  const moveImageResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = imageDragRef.current;
+    if (!drag) return;
+    event.preventDefault();
+    const next = Math.max(
+      40,
+      Math.min(drag.maxWidth, Math.round(drag.startWidth + event.clientX - drag.startX)),
+    );
+    if (next === drag.width) return;
+    drag.width = next;
+    drag.img.style.width = `${next}px`;
+    drag.img.style.maxWidth = '100%';
+    drag.img.style.height = 'auto';
+    // 图片已经按新宽度排版，让手柄和宽度数字跟着它走
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const rect = drag.img.getBoundingClientRect();
+    const box = wrap.getBoundingClientRect();
+    const gripLeft = Math.max(2, Math.min(rect.right - box.left - 8, box.width - 18));
+    const visibleTop = Math.max(rect.top - box.top, 0);
+    const visibleBottom = Math.min(rect.bottom - box.top, box.height);
+    const gripTop = Math.max(2, Math.min(Math.round((visibleTop + visibleBottom) / 2) - 8, box.height - 18));
+    setImageBar((prev) =>
+      prev && prev.pos === drag.pos ? { ...prev, width: next, gripLeft, gripTop } : prev,
+    );
+  };
+
+  const endImageResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = imageDragRef.current;
+    if (!drag) return;
+    imageDragRef.current = null;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    const editor = editorRef.current;
+    if (!editor) return;
+    const node = editor.state.doc.nodeAt(drag.pos);
+    if (!node || node.type.name !== 'image') {
+      setImageBar(null);
+      return;
+    }
+    if (drag.width === drag.startWidth) {
+      // 宽度没变就别写死数值，恢复原来的自适应宽度
+      const { width } = parseImageAlt(String(node.attrs.alt || ''));
+      if (width) {
+        drag.img.style.width = `${width}px`;
+        drag.img.style.maxWidth = '100%';
+        drag.img.style.height = 'auto';
+      } else {
+        drag.img.style.width = '';
+        drag.img.style.maxWidth = '';
+        drag.img.style.height = '';
+      }
+      requestAnimationFrame(() => placeImageBar(drag.pos));
+      return;
+    }
+    editor
+      .chain()
+      .setNodeSelection(drag.pos)
+      .updateAttributes('image', { alt: withImageWidth(String(node.attrs.alt || ''), drag.width) })
+      .run();
+    requestAnimationFrame(() => placeImageBar(drag.pos));
+  };
+
+  /** 手柄聚焦时用方向键微调，补足不方便拖拽的场景 */
+  const nudgeImageResize = (delta: number) => {
+    const editor = editorRef.current;
+    const bar = imageBar;
+    if (!editor || !bar) return;
+    const node = editor.state.doc.nodeAt(bar.pos);
+    if (!node || node.type.name !== 'image') {
+      setImageBar(null);
+      return;
+    }
+    const rawAlt = String(node.attrs.alt || '');
+    const el = editor.view.nodeDOM(bar.pos);
+    const container = el instanceof HTMLImageElement && el.parentElement ? el.parentElement.clientWidth : 0;
+    const maxWidth = container ? Math.min(4000, Math.max(80, container)) : 4000;
+    const base = parseImageAlt(rawAlt).width || bar.width;
+    const next = Math.max(40, Math.min(maxWidth, Math.round(base + delta)));
+    editor
+      .chain()
+      .setNodeSelection(bar.pos)
+      .updateAttributes('image', { alt: withImageWidth(rawAlt, next) })
+      .run();
+    requestAnimationFrame(() => placeImageBar(bar.pos));
+  };
+
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -601,9 +809,13 @@ export function RichEditor({
             mouse.preventDefault();
             // 右击不自动挪光标，但菜单里的加粗 / 复制得作用在点到的位置
             const at = view.posAtCoords({ left: mouse.clientX, top: mouse.clientY });
-            // 点到图片时把地址一起带给右键菜单，菜单里才能多出「上传到七牛云」
+            // 点到图片时把地址一起带给右键菜单，菜单里才能多出「上传到七牛云」。
+            // 先按坐标命中图片：块级图片右侧留白用 posAtCoords 会落到相邻段落里
+            const hit = imageHitAtPoint(view, mouse.clientX, mouse.clientY);
             let image: { src: string; alt: string } | undefined;
-            if (at) {
+            if (hit) {
+              image = { src: String(hit.node.attrs.src || ''), alt: String(hit.node.attrs.alt || '') };
+            } else if (at) {
               const node =
                 view.state.doc.nodeAt(at.pos) ??
                 (at.pos > 0 ? view.state.doc.nodeAt(at.pos - 1) : null);
@@ -611,9 +823,10 @@ export function RichEditor({
                 image = { src: String(node.attrs.src || ''), alt: String(node.attrs.alt || '') };
               }
             }
+            const caret = hit ? hit.pos : at?.pos ?? null;
             const { from, to } = view.state.selection;
-            if (at && (from === to || at.pos < from || at.pos > to)) {
-              view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at.pos)));
+            if (caret != null && (from === to || caret < from || caret > to)) {
+              view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, caret)));
               view.focus();
             }
             window.dispatchEvent(
@@ -666,15 +879,17 @@ export function RichEditor({
         // 新粘贴 / 新插入的图片在下一帧补上地址
         void hydrateAssetImages(editor.view.dom);
       },
-      onBlur({ editor }) {
+      onBlur({ editor, event }) {
         if (saveTimer.current) window.clearTimeout(saveTimer.current);
         saveTimer.current = 0;
         if (dirty.current) {
           dirty.current = false;
           changeRef.current(markdownOf(editor));
         }
-        // 点到编辑区外就收起图片宽度条（条上按钮已阻止默认，不会触发这里）
-        setImageBar(null);
+        // 点到编辑区外就收起图片宽度条（条上按钮已阻止默认，不会触发这里）；
+        // Tab 把焦点移到手柄 / 浮层上时也保留，方向键才能继续微调
+        const next = event.relatedTarget as Element | null;
+        if (!next?.closest?.('.rich-objbar, .rich-img-grip')) setImageBar(null);
         setMenu(null);
       },
       onDestroy() {
@@ -1438,62 +1653,86 @@ export function RichEditor({
         </button>
       )}
       {imageBar && (
-        <div
-          className="rich-objbar rich-img-bar"
-          style={{ left: imageBar.left, top: imageBar.top }}
-          role="toolbar"
-          aria-label={tr('图片宽度')}
-        >
-          <button
-            type="button"
-            title={tr('缩小 10%')}
-            aria-label={tr('缩小图片')}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => resizeImage(0.9)}
+        <>
+          <div
+            className="rich-objbar rich-img-bar"
+            style={{ left: imageBar.left, top: imageBar.top }}
+            role="toolbar"
+            aria-label={tr('图片宽度')}
+            onContextMenu={onImageChromeMenu}
           >
-            <Minus size={14} />
-          </button>
-          <span className="rich-img-size">{imageBar.width ? `${imageBar.width}px` : tr('原始')}</span>
-          <button
-            type="button"
-            title={tr('放大 10%')}
-            aria-label={tr('放大图片')}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => resizeImage(1.1)}
-          >
-            <Plus size={14} />
-          </button>
-          <span className="rich-objbar-sep" />
-          <button
-            type="button"
-            title={tr('去掉宽度限制，按原图显示')}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => resizeImage(null)}
-          >
-            <RotateCcw size={13} /> {tr('原始')}
-          </button>
-          {imageBar.broken ? (
             <button
               type="button"
-              title={tr('重新加载这张图片')}
-              aria-label={tr('重新加载图片')}
+              title={tr('缩小 10%')}
+              aria-label={tr('缩小图片')}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={retryImage}
+              onClick={() => resizeImage(0.9)}
             >
-              <RotateCcw size={13} /> {tr('重新加载')}
+              <Minus size={14} />
             </button>
-          ) : (
+            <span className="rich-img-size">{imageBar.width ? `${imageBar.width}px` : tr('原始')}</span>
             <button
               type="button"
-              title={tr('预览图片')}
-              aria-label={tr('预览图片')}
+              title={tr('放大 10%')}
+              aria-label={tr('放大图片')}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={previewImage}
+              onClick={() => resizeImage(1.1)}
             >
-              <Eye size={14} />
+              <Plus size={14} />
             </button>
-          )}
-        </div>
+            <span className="rich-objbar-sep" />
+            <button
+              type="button"
+              title={tr('去掉宽度限制，按原图显示')}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => resizeImage(null)}
+            >
+              <RotateCcw size={13} /> {tr('原始')}
+            </button>
+            {imageBar.broken ? (
+              <button
+                type="button"
+                title={tr('重新加载这张图片')}
+                aria-label={tr('重新加载图片')}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={retryImage}
+              >
+                <RotateCcw size={13} /> {tr('重新加载')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                title={tr('预览图片')}
+                aria-label={tr('预览图片')}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={previewImage}
+              >
+                <Eye size={14} />
+              </button>
+            )}
+          </div>
+          {/* 右缘圆点手柄：按住左右拖，比连点加减按钮快得多 */}
+          <button
+            type="button"
+            className="rich-img-grip"
+            style={{ left: imageBar.gripLeft, top: imageBar.gripTop }}
+            title={tr('按住左右拖动调整图片宽度')}
+            aria-label={tr('拖动调整图片宽度')}
+            onContextMenu={onImageChromeMenu}
+            onMouseDown={(event) => event.preventDefault()}
+            onPointerDown={startImageResize}
+            onPointerMove={moveImageResize}
+            onPointerUp={endImageResize}
+            onPointerCancel={endImageResize}
+            onBlur={() => setImageBar(null)}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                event.preventDefault();
+                nudgeImageResize(event.key === 'ArrowLeft' ? -10 : 10);
+              }
+            }}
+          />
+        </>
       )}
       {linkPop && (
         <div

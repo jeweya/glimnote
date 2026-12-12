@@ -70,6 +70,7 @@ import {
   saveNotebookOrder,
   type NotebookOrder,
 } from '../lib/notebookOrder';
+import { loadNoteOrderBook, remapNoteOrderViews, removeNoteOrderViews } from '../lib/noteOrder';
 import { flushPrivacySync, syncPrivacyNow } from '../lib/privacySync';
 import { syncKeysNow } from '../lib/keySync';
 import { usePrivacy } from './privacy';
@@ -83,6 +84,8 @@ export interface Toast {
   action?: { label: string; run: () => void };
   /** 第二个操作，例如删掉入口后的「去市场」；和 action 并列显示 */
   alt?: { label: string; run: () => void };
+  /** 自动消失前停留的毫秒数：右下角进度条按它走完 */
+  duration: number;
 }
 
 export type SyncState = 'local' | 'pending' | 'syncing' | 'synced' | 'error' | 'offline' | 'conflict';
@@ -259,6 +262,9 @@ interface AppState {
     busy?: boolean,
   ) => void;
   dismissToast: (id: number) => void;
+  /** 鼠标停在提示上时暂停倒计时，移开再继续 */
+  pauseToast: (id: number) => void;
+  resumeToast: (id: number) => void;
   configureGit: (cfg: GitConfig, token: string, login: string) => void;
   disconnectGit: () => void;
   syncNow: (force?: boolean, allowLocked?: boolean) => Promise<void>;
@@ -411,6 +417,27 @@ function applyTheme(theme: AppState['theme']) {
   }
 }
 
+/**
+ * 每条提示自己的倒计时。鼠标停在提示上时把计时器停掉并记下剩余时间，
+ * 移开后接着走——长提示（转存失败原因之类）才有时间看清。
+ */
+const toastTimers = new Map<number, { handle: number; dueAt: number; remaining: number }>();
+
+function scheduleToastDismiss(id: number, ms: number) {
+  const dueAt = Date.now() + ms;
+  const handle = window.setTimeout(() => {
+    toastTimers.delete(id);
+    useApp.getState().dismissToast(id);
+  }, ms);
+  toastTimers.set(id, { handle, dueAt, remaining: ms });
+}
+
+function clearToastTimer(id: number) {
+  const timer = toastTimers.get(id);
+  if (timer?.handle) window.clearTimeout(timer.handle);
+  toastTimers.delete(id);
+}
+
 export const useApp = create<AppState>((set, get) => ({
   ready: false,
   notes: [],
@@ -502,6 +529,8 @@ export const useApp = create<AppState>((set, get) => ({
     usePrivacy.getState().reloadFromStorage();
     // 仓库里已有的 AI / 七牛密钥总是带回本机（上传开关只控制要不要往外传）
     await syncKeysNow().catch(() => {});
+    // 自定义排序记录也在仓库里：启动时先读一遍，旧版 localStorage 会顺手迁进文件
+    await loadNoteOrderBook().catch(() => {});
     const notes = await repo.loadNotes();
     const trash = await repo.loadTrash();
     rebuild(notes);
@@ -589,6 +618,8 @@ export const useApp = create<AppState>((set, get) => ({
     usePrivacy.getState().reloadFromStorage();
     // 另一台设备改过仓库里的密钥时，这里也自动补上，不需要先拨开关
     await syncKeysNow().catch(() => {});
+    // 排序记录可能被另一台设备改过：以磁盘上的文件为准重新读进来
+    await loadNoteOrderBook(true).catch(() => {});
     // 同步 / 外部改动之后，首页把 home/ 里的分组和入口重读一遍
     window.dispatchEvent(new Event('glimnote:repo-refreshed'));
   },
@@ -1709,6 +1740,8 @@ export const useApp = create<AppState>((set, get) => ({
     // 改名后手动顺序也要跟着换名字，否则这一级会退回按名称排
     const order = orderAfterRename(get().notebookOrder, path, next);
     saveNotebookOrder(order);
+    // 笔记的自定义顺序按显示路径记，改名 / 移动时同样要换到新路径
+    await remapNoteOrderViews(path, next);
     // 视图已经指向新名字，列表和搜索索引必须在同一个 set 里换成新路径：
     // 等 refresh() 读完整个仓库再更新的话，中间这段时间 view 是新笔记本、
     // notes 还挂在旧笔记本上，列表和笔记本内的搜索会短暂地什么都搜不到。
@@ -1766,6 +1799,7 @@ export const useApp = create<AppState>((set, get) => ({
 
     const order = orderAfterMove(get().notebookOrder, path, next, target, targetSiblings, index, finalName);
     saveNotebookOrder(order);
+    await remapNoteOrderViews(path, next);
 
     const view = get().view;
     const nextView =
@@ -1798,6 +1832,7 @@ export const useApp = create<AppState>((set, get) => ({
     localStorage.setItem('glimnote.notebooks', JSON.stringify(notebooks));
     const order = orderAfterRemove(get().notebookOrder, path);
     saveNotebookOrder(order);
+    await removeNoteOrderViews(path);
     const view = get().view;
     const nextView =
       view.type === 'notebook' && (view.value === path || view.value.startsWith(`${path}/`))
@@ -1820,13 +1855,37 @@ export const useApp = create<AppState>((set, get) => ({
 
   toast(text, kind = 'info', action, alt, holdMs, busy) {
     const id = Date.now() + Math.random();
-    set({ toasts: [...get().toasts, { id, text, kind, action, alt, busy }].slice(-3) });
-    // 错误提示也自动消失（停留久一点），否则内容较长时容易一直挂在右下角
-    window.setTimeout(() => get().dismissToast(id), holdMs ?? (action || alt ? 5000 : kind === 'error' ? 10000 : 2600));
+    // 普通提示 3.6 秒够读完；带「撤销」的多留一会儿；警告/错误更久，避免一闪而过
+    const duration =
+      holdMs ?? (action || alt ? 7000 : kind === 'warn' ? 8000 : kind === 'error' ? 10000 : 3600);
+    const next: Toast = { id, text, kind, action, alt, busy, duration };
+    const all = [next, ...get().toasts];
+    // 警告/错误在顶部单独成层，不能被几条成功提示挤掉；两层各自最多留 3 条，新提示在前
+    const alerts = all.filter((t) => t.kind === 'warn' || t.kind === 'error').slice(0, 3);
+    const calm = all.filter((t) => t.kind !== 'warn' && t.kind !== 'error').slice(0, 3);
+    const kept = new Set([...alerts, ...calm].map((t) => t.id));
+    for (const old of all) if (!kept.has(old.id)) clearToastTimer(old.id);
+    set({ toasts: all.filter((t) => kept.has(t.id)) });
+    scheduleToastDismiss(id, duration);
   },
 
   dismissToast(id) {
+    clearToastTimer(id);
     set({ toasts: get().toasts.filter((t) => t.id !== id) });
+  },
+
+  pauseToast(id) {
+    const timer = toastTimers.get(id);
+    if (!timer?.handle) return;
+    window.clearTimeout(timer.handle);
+    timer.remaining = Math.max(0, timer.dueAt - Date.now());
+    timer.handle = 0;
+  },
+
+  resumeToast(id) {
+    const timer = toastTimers.get(id);
+    if (!timer || timer.handle) return;
+    scheduleToastDismiss(id, Math.max(300, timer.remaining));
   },
 
   configureGit(cfg, token, login) {

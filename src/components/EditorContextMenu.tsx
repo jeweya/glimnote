@@ -3,6 +3,7 @@ import { openSearchPanel } from '@codemirror/search';
 import {
   Bold,
   ClipboardPaste,
+  CloudDownload,
   CloudUpload,
   Copy,
   Heading1,
@@ -24,6 +25,7 @@ import { getActiveView, toggleLinePrefix, wrapSelection } from '../lib/editorBri
 import { ROOT } from '../lib/storage';
 import { resolveAsset } from '../lib/assets';
 import { isQiniuEnabled, readQiniuConfig, requestQiniuSectionJump } from '../lib/qiniu';
+import { isRemoteImageSrc, remoteImageName } from '../lib/remoteImages';
 import {
   getActiveRichEditor,
   richDeleteSelection,
@@ -170,7 +172,8 @@ export function EditorContextMenu({ onPolish, onNotice }: Props) {
   const tr = useT();
   const [at, setAt] = useState<{ x: number; y: number } | null>(null);
   // 右击到图片时记下地址，菜单顶部多出「上传到七牛云」
-  const [image, setImage] = useState<{ src: string; alt: string } | null>(null);
+  // remote 表示这是别人的外链图片：先下载再转存，而不是从本机仓库里找文件
+  const [image, setImage] = useState<{ src: string; alt: string; remote: boolean } | null>(null);
   // 上传确认弹窗：先选「要不要删本地」，再真正开始传
   const [uploadTarget, setUploadTarget] = useState<AssetTarget | null>(null);
 
@@ -181,8 +184,17 @@ export function EditorContextMenu({ onPolish, onNotice }: Props) {
       ).detail;
       if (!detail) return;
       setAt({ x: detail.x, y: detail.y });
-      // 已经是公网 / data 地址的图片不再提供上传入口
-      setImage(detail.image && !/^(https?:|data:|blob:)/i.test(detail.image.src) ? detail.image : null);
+      const img = detail.image;
+      if (img && isRemoteImageSrc(img.src)) {
+        // 第三方外链：提供「转存到七牛云」
+        setImage({ ...img, remote: true });
+      } else if (img && !/^(https?:|data:|blob:)/i.test(img.src)) {
+        // 仓库内的本地图片：提供「上传到七牛云」
+        setImage({ ...img, remote: false });
+      } else {
+        // 已经是七牛 / data / blob 地址，不需要再传
+        setImage(null);
+      }
     };
     window.addEventListener(OPEN_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_EVENT, onOpen);
@@ -211,10 +223,10 @@ export function EditorContextMenu({ onPolish, onNotice }: Props) {
     setImage(null);
   };
 
-  /** 图片右键专属：本地图片补传到七牛云；没配置就先带用户去配置 */
+  /** 图片右键专属：本地图片补传 / 外链图片转存到七牛云；没配置就先带用户去配置 */
   const uploadImage = () => {
     if (!image) return;
-    const src = image.src;
+    const { src, remote } = image;
     close();
     if (!readQiniuConfig()) {
       onNotice(tr('先配置七牛云，再回来上传这张图片'), 'warn');
@@ -226,6 +238,11 @@ export function EditorContextMenu({ onPolish, onNotice }: Props) {
       onNotice(tr('云存储开关是关着的，先在设置里打开再上传'), 'warn');
       useApp.getState().setSettings(true, 'storage');
       requestQiniuSectionJump();
+      return;
+    }
+    if (remote) {
+      // 外链图片：下载后重新上传，确认弹窗里显示原图预览
+      setUploadTarget({ remoteUrl: src, name: remoteImageName(src), image: true });
       return;
     }
     const notePath = useApp.getState().current?.path || '';
@@ -374,7 +391,11 @@ export function EditorContextMenu({ onPolish, onNotice }: Props) {
   const items: (MenuEntry | 'sep')[] = [
     ...(image
       ? ([
-          { label: tr('上传到七牛云'), icon: <CloudUpload size={14} />, onClick: uploadImage },
+          {
+            label: tr(image.remote ? '转存到七牛云' : '上传到七牛云'),
+            icon: image.remote ? <CloudDownload size={14} /> : <CloudUpload size={14} />,
+            onClick: uploadImage,
+          },
           'sep',
         ] as (MenuEntry | 'sep')[])
       : []),

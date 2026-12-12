@@ -156,6 +156,39 @@ export function richInsertImage(rel: string, alt: string) {
   active?.chain().focus().setImage({ src: rel, alt }).run();
 }
 
+/**
+ * 把文档里所有匹配的图片地址换掉（外链图片转存七牛云用）。
+ * 一次事务改完，撤销也是一步；返回替换的图片数量。
+ */
+export function richReplaceImageSrcs(mapping: { from: string; to: string }[]) {
+  const editor = active;
+  if (!editor || !mapping.length) return 0;
+  const decode = (value: string) => {
+    try {
+      return decodeURI(value);
+    } catch {
+      return value;
+    }
+  };
+  const map = new Map<string, string>();
+  for (const item of mapping) {
+    map.set(item.from, item.to);
+    map.set(decode(item.from), item.to);
+  }
+  const tr = editor.state.tr;
+  let changed = 0;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name !== 'image') return;
+    const src = String(node.attrs.src || '');
+    const to = map.get(src) ?? map.get(decode(src));
+    if (!to || to === src) return;
+    tr.setNodeMarkup(pos, undefined, { ...node.attrs, src: to });
+    changed += 1;
+  });
+  if (changed) editor.view.dispatch(tr);
+  return changed;
+}
+
 export function richInsertAttachment(rel: string, label: string) {
   active
     ?.chain()
