@@ -21,8 +21,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { Editor as TiptapEditor } from '@tiptap/core';
-import { TextSelection } from '@tiptap/pm/state';
+import { Editor as TiptapEditor, Extension } from '@tiptap/core';
+import { Plugin, TextSelection } from '@tiptap/pm/state';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import type { EditorView } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
@@ -65,8 +65,8 @@ interface Props {
   note: Note;
   onChange: (content: string) => void;
   onNotice?: (text: string) => void;
-  /** 打字机模式：输入时让光标所在行保持在编辑区垂直中央 */
-  typewriter?: boolean;
+  /** 阅读模式：正文只读，仅保留滚动、选中、复制和链接 / 图片的阅读操作 */
+  readOnly?: boolean;
   /** 重新挂载时把光标放回这里（ProseMirror 文档位置） */
   initialPos?: number;
   /** 挂载后自动聚焦 */
@@ -146,17 +146,6 @@ function imageHitAtPoint(view: EditorView, x: number, y: number): ImageHit | nul
     if (!best || area > best.area) best = { img, area };
   }
   return best ? imageHitAtDom(view, best.img) : null;
-}
-
-/** 把光标所在行滚到编辑区正中 */
-function centerOn(editor: TiptapEditor) {
-  const host = editor.view.dom.closest('.rich-scroll') as HTMLElement | null;
-  if (!host) return;
-  const coords = editor.view.coordsAtPos(editor.state.selection.head);
-  const rect = host.getBoundingClientRect();
-  const target = host.scrollTop + (coords.top + coords.bottom) / 2 - (rect.top + rect.height / 2);
-  const max = host.scrollHeight - host.clientHeight;
-  host.scrollTop = Math.max(0, Math.min(target, max));
 }
 
 function dateText() {
@@ -324,7 +313,7 @@ export function RichEditor({
   note,
   onChange,
   onNotice,
-  typewriter = false,
+  readOnly = false,
   initialPos = 0,
   focusOnMount = false,
   highlightTerms,
@@ -338,7 +327,7 @@ export function RichEditor({
   const changeRef = useRef(onChange);
   const noticeRef = useRef(onNotice);
   const wikiRef = useRef(onWiki);
-  const typewriterRef = useRef(typewriter);
+  const readOnlyRef = useRef(readOnly);
   const templatesRef = useRef<Template[]>([]);
   const saveTimer = useRef(0);
   const dirty = useRef(false);
@@ -391,7 +380,7 @@ export function RichEditor({
   changeRef.current = onChange;
   noticeRef.current = onNotice;
   wikiRef.current = onWiki;
-  typewriterRef.current = typewriter;
+  readOnlyRef.current = readOnly;
 
   useEffect(() => {
     void listTemplates().then((list) => {
@@ -403,6 +392,11 @@ export function RichEditor({
   function syncTableChip(editor: TiptapEditor) {
     const wrap = wrapRef.current;
     if (!wrap) return;
+    // 阅读模式不提供编辑入口，表格右上角不浮按钮
+    if (readOnlyRef.current) {
+      setTableChip(null);
+      return;
+    }
     const { $from } = editor.state.selection;
     let depth = $from.depth;
     while (depth > 0 && $from.node(depth).type.name !== 'table') depth -= 1;
@@ -741,7 +735,19 @@ export function RichEditor({
     const edit = new TiptapEditor({
       element: host,
       content: markdownToHtml(noteRef.current.content),
+      editable: !readOnlyRef.current,
       extensions: [
+        // 阅读模式兜底：任何会改文档的事务都拦掉，避免快捷键或输入法绕开只读
+        Extension.create({
+          name: 'readOnlyGuard',
+          addProseMirrorPlugins() {
+            return [
+              new Plugin({
+                filterTransaction: (transaction) => !readOnlyRef.current || !transaction.docChanged,
+              }),
+            ];
+          },
+        }),
         StarterKit.configure({
           hardBreak: false,
           paragraph: false,
@@ -860,9 +866,6 @@ export function RichEditor({
       onSelectionUpdate({ editor }) {
         window.dispatchEvent(new CustomEvent('glimnote:editor-selection', { detail: { rich: true } }));
         syncTableChip(editor);
-        if (typewriterRef.current) {
-          requestAnimationFrame(() => requestAnimationFrame(() => centerOn(editor)));
-        }
       },
       onUpdate({ editor }) {
         dirty.current = true;
@@ -1173,6 +1176,30 @@ export function RichEditor({
         if (title) wikiRef.current?.(title);
         return;
       }
+      // 阅读模式：链接直接打开浏览器，图片直接看大图，不再弹编辑浮层
+      if (readOnlyRef.current) {
+        const readAnchor = target?.closest<HTMLAnchorElement>('a[href]');
+        if (readAnchor && dom.contains(readAnchor)) {
+          event.preventDefault();
+          const href = readAnchor.getAttribute('href') || '';
+          if (/^https?:/i.test(href)) {
+            void openExternal(href).catch((err) => {
+              noticeRef.current?.(err instanceof Error ? err.message : String(err));
+            });
+          }
+          return;
+        }
+        if (target?.tagName === 'IMG') {
+          event.preventDefault();
+          const img = target as HTMLImageElement;
+          window.dispatchEvent(
+            new CustomEvent('glimnote:image-preview', {
+              detail: { url: img.currentSrc || img.src, alt: img.alt || t('图片') },
+            }),
+          );
+          return;
+        }
+      }
       const anchor = target?.closest<HTMLAnchorElement>('a[href]');
       if (anchor && dom.contains(anchor)) {
         // 不拦的话 Electron 窗口会直接跳到网页，编辑中的笔记就没了
@@ -1242,6 +1269,19 @@ export function RichEditor({
     // 只在换笔记时重建；打字不应重置编辑器
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note.id]);
+
+  // 阅读模式只切换可编辑状态，不重建文档，滚动位置与选中内容都保留
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.setEditable(!readOnly, false);
+    if (readOnly) {
+      setMenu(null);
+      setTableChip(null);
+      setImageBar(null);
+      setLinkPop(null);
+    }
+  }, [readOnly]);
 
   // 隐藏浮层：编辑区滚动或窗口尺寸变化后坐标就不再准了
   useEffect(() => {
@@ -1571,7 +1611,7 @@ export function RichEditor({
 
   return (
     <div
-      className={typewriter ? 'rich-host typewriter' : 'rich-host'}
+      className="rich-host"
       ref={wrapRef}
       onKeyDownCapture={onKeyDownCapture}
     >

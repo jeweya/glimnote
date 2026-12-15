@@ -1801,39 +1801,6 @@
   cursor: zoom-in;
 }
 
-/* ---------- 专注模式里的打字机开关 ---------- */
-.focus-topbar .focus-chip {
-  pointer-events: auto;
-  height: 22px;
-  padding: 0 9px;
-  border-radius: var(--r-full);
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--text-3);
-  font-size: var(--fs-xs);
-  transition:
-    color var(--dur-micro),
-    border-color var(--dur-micro),
-    background-color var(--dur-micro);
-}
-.focus-topbar .focus-chip:hover {
-  color: var(--text-1);
-  border-color: var(--line-strong);
-}
-.focus-topbar .focus-chip.on {
-  border-color: transparent;
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-/* 打字机模式：上下留出半屏，行才能停在正中间 */
-.cm-host.typewriter .cm-scroller {
-  padding-top: 40vh;
-}
-.focus-mode .cm-host.typewriter .cm-scroller {
-  padding-top: 36vh;
-}
-
 /* ---------- 快捷键设置 ---------- */
 .keys-hint {
   margin: -2px 0 10px;
@@ -5401,7 +5368,7 @@ button.ext-link {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 28px 0 40%;
+  padding: 18px 0 40%;
 }
 .rich-content {
   max-width: calc(var(--editor-measure, 66) * var(--editor-size, 14px));
@@ -5835,12 +5802,76 @@ button.ext-link {
   opacity: 0.75;
 }
 
-/* 专注模式与打字机 */
+/* 专注模式下正文与工具栏之间留一点气口 */
 .focus-mode .rich-scroll {
-  padding-top: 32px;
+  padding-top: 24px;
 }
-.rich-host.typewriter .rich-scroll {
-  padding-bottom: 50%;
+
+/* ---------- 矮窗口紧凑布局（小屏 / 横屏笔记本） ---------- */
+@media (max-height: 820px) {
+  .editor-head {
+    padding-top: 10px;
+  }
+  .editor-title-row {
+    margin-bottom: 2px;
+  }
+  .format-bar {
+    min-height: 34px;
+    padding-top: 3px;
+    padding-bottom: 3px;
+  }
+  .format-bar .fmt-btn {
+    height: 28px;
+  }
+  .format-bar .fmt-btn:not(.fmt-text-btn),
+  .format-bar .icon-btn {
+    width: 28px;
+  }
+  .rich-scroll,
+  .cm-host .cm-scroller,
+  .focus-mode .rich-scroll,
+  .focus-mode .cm-host .cm-scroller {
+    padding-top: 10px;
+  }
+  /* 专注模式默认上边距更大，小屏时也一起收紧 */
+  .focus-mode .editor-main {
+    padding: 0 40px;
+  }
+}
+
+/* ---------- 阅读模式：整篇只读，避免滚动阅读时误改 ---------- */
+.editor-pane.reading-mode .editor-title,
+.editor-pane.reading-mode .editor-title:focus {
+  background: none;
+  cursor: default;
+}
+.format-bar.read-bar {
+  justify-content: space-between;
+  row-gap: 6px;
+}
+.read-bar .fmt-actions {
+  margin-left: 0;
+}
+.read-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.read-flag svg {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+.read-exit {
+  flex: 0 0 auto;
+  height: 28px;
+  gap: 6px;
+}
+.read-exit svg {
+  flex: 0 0 auto;
 }
 
 /* 表格右上角的编辑入口；点中图片后的宽度调节条 */

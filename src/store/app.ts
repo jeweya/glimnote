@@ -137,8 +137,8 @@ interface AppState {
   searchHit: { id: string; query: string } | null;
   theme: 'light' | 'paper' | 'dark' | 'system';
   focusMode: boolean;
-  /** 专注模式里的打字机效果：光标所在行保持垂直居中 */
-  typewriter: boolean;
+  /** 阅读模式：整篇笔记只读，防止滚动阅读时误改 */
+  readingMode: boolean;
   /** 编辑器左侧的目录面板 */
   tocOpen: boolean;
   sidebarOpen: boolean;
@@ -228,7 +228,8 @@ interface AppState {
   openTrash: () => void;
   setTheme: (t: AppState['theme']) => void;
   toggleFocus: () => void;
-  toggleTypewriter: () => void;
+  toggleReadingMode: () => void;
+  setReadingMode: (on: boolean) => void;
   toggleToc: () => void;
   toggleSidebar: () => void;
   setPalette: (open: boolean, mode?: 'search' | 'switch') => void;
@@ -464,7 +465,8 @@ export const useApp = create<AppState>((set, get) => ({
   searchHit: null,
   theme: loadTheme(),
   focusMode: false,
-  typewriter: localStorage.getItem('glimnote.typewriter') === '1',
+  // 阅读模式只在本次使用里生效，不持久化：重开应用默认还是可编辑
+  readingMode: false,
   tocOpen: localStorage.getItem('glimnote.toc') === '1',
   sidebarOpen: true,
   paletteOpen: false,
@@ -1589,18 +1591,12 @@ export const useApp = create<AppState>((set, get) => ({
     set({ focusMode: !get().focusMode });
   },
 
-  toggleTypewriter() {
-    const typewriter = !get().typewriter;
-    localStorage.setItem('glimnote.typewriter', typewriter ? '1' : '0');
-    set({ typewriter });
-    get().toast(
-      typewriter
-        ? get().focusMode
-          ? '打字机模式已开启 · 光标保持居中'
-          : '打字机模式已开启 · 进入专注模式后生效'
-        : '打字机模式已关闭',
-      'info',
-    );
+  toggleReadingMode() {
+    set({ readingMode: !get().readingMode });
+  },
+
+  setReadingMode(on) {
+    if (get().readingMode !== on) set({ readingMode: on });
   },
 
   toggleToc() {

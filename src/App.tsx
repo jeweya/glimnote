@@ -35,7 +35,6 @@ import { UpdateDialog } from './components/UpdateDialog';
 import { PrivacyDialog } from './components/PrivacyDialog';
 import { usePrivacy } from './store/privacy';
 import { useHome } from './store/home';
-import { noteNeedsPassword } from './lib/privacy';
 import { useLang, useT } from './lib/i18n';
 
 let started = false;
@@ -81,13 +80,10 @@ export default function App() {
   const view = useApp((s) => s.view);
   const query = useApp((s) => s.query);
   const focusMode = useApp((s) => s.focusMode);
-  const typewriter = useApp((s) => s.typewriter);
-  const toggleTypewriter = useApp((s) => s.toggleTypewriter);
   const cfg = useApp((s) => s.cfg);
   const token = useApp((s) => s.token);
   const syncInterval = useApp((s) => s.syncInterval);
   const locked = useApp((s) => s.locked);
-  const currentLocked = usePrivacy((s) => (current ? noteNeedsPassword(current, s, s.unlocked) : false));
 
   useEffect(() => {
     // 锁着的时候先别读仓库、别自动同步：解锁后再启动，避免密码还没输就先拉了一轮数据
@@ -119,6 +115,11 @@ export default function App() {
         }
         if (s.moveNoteId) {
           s.setMoveNote(null);
+          return;
+        }
+        // 阅读模式优先退出，再退专注模式，避免一次 Esc 把两层都关掉
+        if (s.readingMode) {
+          s.toggleReadingMode();
           return;
         }
         if (s.focusMode) s.toggleFocus();
@@ -155,11 +156,12 @@ export default function App() {
           case 'focus':
             s.toggleFocus();
             break;
+          case 'read':
+            if (s.current && s.view.type !== 'trash') s.toggleReadingMode();
+            else handled = false;
+            break;
           case 'toc':
             s.toggleToc();
-            break;
-          case 'typewriter':
-            s.toggleTypewriter();
             break;
           case 'sync':
             // 手动同步 = 明确要求现在提交，不等自动提交间隔
@@ -556,20 +558,6 @@ export default function App() {
           <NoteList />
         )}
         {isHome ? null : isTodo ? <TaskDetail /> : isIdeas || isLibrary ? null : <EditorPane />}
-        {focusMode && (
-          <div className="focus-topbar">
-            <span>{t('专注模式 · Esc 退出')}</span>
-            {current && <span>· {currentLocked ? t('隐私笔记') : current.title}</span>}
-            <button
-              className={cn('focus-chip', typewriter && 'on')}
-              onClick={toggleTypewriter}
-              title={t('打字机模式：光标始终保持垂直居中')}
-              aria-pressed={typewriter}
-            >
-              {t('打字机')}
-            </button>
-          </div>
-        )}
       </div>
       <Palette />
       <SettingsModal />

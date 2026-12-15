@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
+  BookOpen,
   Check,
   ChevronRight,
   Copy,
@@ -19,6 +20,7 @@ import {
   RotateCcw,
   Undo2,
   Sparkles,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -27,7 +29,7 @@ import { useApp } from '../store/app';
 import { getBacklinks, duplicateNote } from '../lib/repo';
 import { wordCount } from '../lib/markdown';
 import { highlightTermsOf } from '../lib/search';
-import { cn, friendlyTime, fullDate } from '../lib/utils';
+import { cn, friendlyTime } from '../lib/utils';
 import { useT } from '../lib/i18n';
 import { exportNoteHtml, exportNoteMarkdown, printNote } from '../lib/export';
 import { getActiveView } from '../lib/editorBridge';
@@ -55,6 +57,7 @@ import { TocPanel } from './TocPanel';
 import { PrivacyGate } from './PrivacyDialog';
 import { usePrivacy } from '../store/privacy';
 import { noteNeedsPassword } from '../lib/privacy';
+import { isNoteWindow } from '../lib/windowMode';
 
 /** 点在滚动条上时不能抢：拖动滚动条本身不算「点空白」 */
 function hitsScrollbar(el: HTMLElement, clientX: number) {
@@ -88,10 +91,10 @@ export function EditorPane() {
   const refresh = useApp((s) => s.refresh);
   const select = useApp((s) => s.select);
   const setView = useApp((s) => s.setView);
-  const setQuery = useApp((s) => s.setQuery);
   const toggleFocus = useApp((s) => s.toggleFocus);
   const focusMode = useApp((s) => s.focusMode);
-  const typewriter = useApp((s) => s.typewriter);
+  const readingMode = useApp((s) => s.readingMode);
+  const toggleReadingMode = useApp((s) => s.toggleReadingMode);
   const tocOpen = useApp((s) => s.tocOpen);
   const toggleToc = useApp((s) => s.toggleToc);
   const create = useApp((s) => s.create);
@@ -142,6 +145,8 @@ export function EditorPane() {
 
   useEffect(() => {
     setPreview(false);
+    // 阅读模式只针对当前这篇：换笔记就回到可编辑，避免打开新笔记却改不了
+    useApp.getState().setReadingMode(false);
     // 小眼睛（原始 Markdown）不跨笔记保留：每次切换都从所见即所得开始
     setLive(true);
     setTagInput(false);
@@ -153,6 +158,18 @@ export function EditorPane() {
     editorPos.current = 0;
     focusEditor.current = false;
   }, [note?.id]);
+
+  // 单篇窗口没有全局快捷键处理，阅读模式里自己接住 Esc 退出
+  useEffect(() => {
+    if (!readingMode || !isNoteWindow) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      useApp.getState().setReadingMode(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [readingMode]);
 
   // 富文本编辑器里双击 / 点击放大图片时发事件，这里统一弹出大图
   useEffect(() => {
@@ -251,7 +268,6 @@ export function EditorPane() {
 
   const words = wordCount(note.content);
   const minutes = Math.max(1, Math.round(words / 400));
-  const segments = note.notebook ? note.notebook.split('/') : [];
 
   const commitTitle = () => {
     const clean = titleDraft.trim();
@@ -292,36 +308,25 @@ export function EditorPane() {
     setPreview((p) => !p);
   };
 
+  const doUndo = () => {
+    if (live && getActiveRichEditor()) {
+      richUndo();
+      return;
+    }
+    const v = getActiveView();
+    if (v) undo(v);
+  };
+
+  const doRedo = () => {
+    if (live && getActiveRichEditor()) {
+      richRedo();
+      return;
+    }
+    const v = getActiveView();
+    if (v) redo(v);
+  };
+
   const menuItems: (MenuEntry | 'sep')[] = [
-    {
-      label: t('撤销'),
-      icon: <Undo2 size={14} />,
-      kbd: 'Ctrl Z',
-      disabled: preview,
-      onClick: () => {
-        if (live && getActiveRichEditor()) {
-          richUndo();
-          return;
-        }
-        const v = getActiveView();
-        if (v) undo(v);
-      },
-    },
-    {
-      label: t('重做'),
-      icon: <Redo2 size={14} />,
-      kbd: 'Ctrl Y',
-      disabled: preview,
-      onClick: () => {
-        if (live && getActiveRichEditor()) {
-          richRedo();
-          return;
-        }
-        const v = getActiveView();
-        if (v) redo(v);
-      },
-    },
-    'sep',
     { label: t('导出 Markdown'), icon: <Download size={14} />, onClick: () => exportNoteMarkdown(note) },
     {
       label: t('导出 HTML'),
@@ -331,7 +336,6 @@ export function EditorPane() {
         toast(t('已导出 HTML（图片已内嵌）'), 'success');
       },
     },
-    { label: t('打印 / 保存 PDF'), icon: <Printer size={14} />, onClick: () => void printNote(note) },
     // 「阅读预览」入口暂时隐藏：相关功能与代码都保留，只是不再出现在「更多」菜单里
     ...(false
       ? [
@@ -437,20 +441,40 @@ export function EditorPane() {
       >
         <ListTree size={16} strokeWidth={1.75} />
       </button>
-      <button
-        className={cn('icon-btn', aiPanelOpen && 'on')}
-        onClick={() => setAiPanelOpen((v) => !v)}
-        title={t('AI 写作助手：对话、润色选中文字、接着续写')}
-        aria-haspopup="dialog"
-        aria-expanded={aiPanelOpen}
-      >
-        <Sparkles size={16} strokeWidth={1.75} />
+      {!readingMode && !preview && (
+        <button
+          className={cn('icon-btn', aiPanelOpen && 'on')}
+          onClick={() => setAiPanelOpen((v) => !v)}
+          title={t('AI 写作助手：对话、润色选中文字、接着续写')}
+          aria-haspopup="dialog"
+          aria-expanded={aiPanelOpen}
+        >
+          <Sparkles size={16} strokeWidth={1.75} />
+        </button>
+      )}
+      <button className="icon-btn" onClick={openMenu} title={t('更多')}>
+        <MoreHorizontal size={16} strokeWidth={1.75} />
       </button>
-      <button className="icon-btn" onClick={toggleFocus} title={t('专注模式  Ctrl+Shift+F')}>
-        <Maximize2 size={16} strokeWidth={1.75} />
+    </>
+  );
+
+  /** 阅读模式只留「看」相关的操作，退出按钮带文字，不让人找不到出口 */
+  const readActions = (
+    <>
+      <button
+        className={cn('icon-btn', tocOpen && 'on')}
+        onClick={toggleToc}
+        title={t('目录  Ctrl+Shift+O')}
+        aria-pressed={tocOpen}
+      >
+        <ListTree size={16} strokeWidth={1.75} />
       </button>
       <button className="icon-btn" onClick={openMenu} title={t('更多')}>
         <MoreHorizontal size={16} strokeWidth={1.75} />
+      </button>
+      <button className="btn btn-secondary read-exit" onClick={toggleReadingMode}>
+        <BookOpen size={14} strokeWidth={1.75} />
+        {t('退出阅读')}
       </button>
     </>
   );
@@ -460,7 +484,7 @@ export function EditorPane() {
    * 这里接住空白处的点击，按点击高度落到最近的一行；正文内部仍交给编辑器自己处理。
    */
   const focusEditorFromBlank = (event: MouseEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || isTrash || preview) return;
+    if (event.button !== 0 || isTrash || preview || readingMode) return;
     const target = event.target as HTMLElement;
     if (target.closest(INTERACTIVE_SELECTOR)) return;
 
@@ -512,142 +536,165 @@ export function EditorPane() {
   };
 
   return (
-    <section className="editor-pane">
+    <section className={cn('editor-pane', readingMode && 'reading-mode')}>
       <div className="editor-head">
-        <div className="crumb">
-          <button
-            onClick={() => {
-              setView({ type: 'notebook', value: 'all' });
-              setQuery('');
-            }}
-          >
-            {t('全部笔记')}
-          </button>
-          {segments.map((seg, i) => (
-            <span key={seg + i} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <ChevronRight size={14} />
-              <button onClick={() => setView({ type: 'notebook', value: segments.slice(0, i + 1).join('/') })}>
-                {seg}
-              </button>
-            </span>
-          ))}
-          {isTrash && (
-            <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <ChevronRight size={14} />
-              <span style={{ color: 'var(--danger)' }}>{t('回收站')}</span>
-            </span>
+        <div className="editor-title-row">
+          {isTrash ? (
+            <h1 className="editor-title" style={{ opacity: 0.92 }}>
+              {note.title}
+            </h1>
+          ) : (
+            <input
+              className="editor-title"
+              value={titleDraft}
+              placeholder={t('未命名笔记')}
+              readOnly={readingMode}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={commitTitle}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !readingMode) e.currentTarget.blur();
+              }}
+            />
           )}
-        </div>
 
-        {isTrash ? (
-          <h1 className="editor-title" style={{ opacity: 0.92 }}>
-            {note.title}
-          </h1>
-        ) : (
-          <input
-            className="editor-title"
-            value={titleDraft}
-            placeholder={t('未命名笔记')}
-            onChange={(e) => setTitleDraft(e.target.value)}
-            onBlur={commitTitle}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') e.currentTarget.blur();
-            }}
-          />
-        )}
-
-        <div className="meta-row">
-          <span className="meta-date">
-            {isTrash ? t('删除于 {date}', { date: fullDate(note.deletedAt || note.updated) }) : fullDate(note.created)}
-          </span>
-          <span className="meta-sep" />
-          <span className="meta-date">{t('{n} 字', { n: words })}</span>
-          <span className="meta-sep" />
-          <div className="meta-tags">
-            {note.tags.map((tag) => (
-              <span
-                key={tag}
-                className={cn('tag-chip', !isTrash && 'editable')}
-                title={isTrash ? `#${tag}` : t('点击移除标签 #{tag}', { tag })}
-                onClick={() => {
-                  if (!isTrash)
-                    setTags(
-                      note.id,
-                      note.tags.filter((x) => x !== tag),
-                    );
-                }}
-              >
-                {tag}
-                {!isTrash && <X size={14} style={{ opacity: 0.55 }} />}
-              </span>
-            ))}
-            {!isTrash &&
-              (tagInput ? (
-                <span className="tag-input-wrap">
-                  <input
-                    className="tag-input"
-                    autoFocus
-                    value={tagValue}
-                    placeholder={t('标签名')}
-                    onChange={(e) => {
-                      setTagValue(e.target.value);
-                      setTagIdx(-1);
-                    }}
-                    onBlur={addTag}
-                    onKeyDown={(e) => {
-                      if (e.key === 'ArrowDown' && tagSuggestions.length) {
-                        e.preventDefault();
-                        setTagIdx((i) => (i + 1) % tagSuggestions.length);
-                      } else if (e.key === 'ArrowUp' && tagSuggestions.length) {
-                        e.preventDefault();
-                        setTagIdx((i) => (i - 1 + tagSuggestions.length) % tagSuggestions.length);
-                      } else if (e.key === 'Enter') {
-                        e.preventDefault();
-                        if (tagIdx >= 0 && tagSuggestions[tagIdx]) addTagValue(tagSuggestions[tagIdx][0]);
-                        else addTag();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        setTagValue('');
-                        setTagInput(false);
-                        setTagIdx(-1);
-                      }
-                    }}
-                  />
-                  {tagSuggestions.length > 0 && (
-                    <span className="tag-suggest">
-                      {tagSuggestions.map(([t, c], i) => (
-                        <button
-                          key={t}
-                          type="button"
-                          className={cn('tag-suggest-item', i === tagIdx && 'on')}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onMouseEnter={() => setTagIdx(i)}
-                          onClick={() => addTagValue(t)}
-                        >
-                          <span>{t}</span>
-                          <em>{c}</em>
-                        </button>
-                      ))}
-                    </span>
-                  )}
+          {note.tags.length > 0 && (
+            <div className="title-tags">
+              {note.tags.map((tag) => (
+                <span
+                  key={tag}
+                  className={cn('tag-chip', !isTrash && !readingMode && 'editable')}
+                  title={isTrash || readingMode ? `#${tag}` : t('点击移除标签 #{tag}', { tag })}
+                  onClick={() => {
+                    if (!isTrash && !readingMode)
+                      setTags(
+                        note.id,
+                        note.tags.filter((x) => x !== tag),
+                      );
+                  }}
+                >
+                  {tag}
+                  {!isTrash && !readingMode && <X size={12} style={{ opacity: 0.55 }} />}
                 </span>
-              ) : (
-                <button className="tag-add" onClick={() => setTagInput(true)}>
-                  + {t('标签')}
-                </button>
               ))}
-          </div>
-
-          {isTrash && (
-            <div className="editor-actions">
-              <button className="btn btn-secondary" style={{ height: 28 }} onClick={() => void restore(note.id)}>
-                <RotateCcw size={14} strokeWidth={1.75} /> {t('恢复')}
-              </button>
-              <button className="btn btn-danger" style={{ height: 28 }} onClick={() => setConfirmPurge(true)}>
-                <Trash2 size={14} strokeWidth={1.75} /> {t('永久删除')}
-              </button>
             </div>
           )}
+
+          <div className="title-actions">
+            {isTrash ? (
+              <>
+                <button className="btn btn-secondary" style={{ height: 28 }} onClick={() => void restore(note.id)}>
+                  <RotateCcw size={14} strokeWidth={1.75} /> {t('恢复')}
+                </button>
+                <button className="btn btn-danger" style={{ height: 28 }} onClick={() => setConfirmPurge(true)}>
+                  <Trash2 size={14} strokeWidth={1.75} /> {t('永久删除')}
+                </button>
+              </>
+            ) : (
+              <>
+                {!readingMode && (
+                  <span className="title-tag-host">
+                    <button
+                      className={cn('icon-btn', tagInput && 'on')}
+                      onClick={() => setTagInput((v) => !v)}
+                      onMouseDown={(e) => e.preventDefault()}
+                      title={t('加标签')}
+                      aria-pressed={tagInput}
+                    >
+                      <Tag size={16} strokeWidth={1.75} />
+                    </button>
+                    {tagInput && (
+                      <span className="tag-input-wrap title-tag-pop">
+                        <input
+                          className="tag-input"
+                          autoFocus
+                          value={tagValue}
+                          placeholder={t('标签名')}
+                          onChange={(e) => {
+                            setTagValue(e.target.value);
+                            setTagIdx(-1);
+                          }}
+                          onBlur={addTag}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowDown' && tagSuggestions.length) {
+                              e.preventDefault();
+                              setTagIdx((i) => (i + 1) % tagSuggestions.length);
+                            } else if (e.key === 'ArrowUp' && tagSuggestions.length) {
+                              e.preventDefault();
+                              setTagIdx((i) => (i - 1 + tagSuggestions.length) % tagSuggestions.length);
+                            } else if (e.key === 'Enter') {
+                              e.preventDefault();
+                              if (tagIdx >= 0 && tagSuggestions[tagIdx]) addTagValue(tagSuggestions[tagIdx][0]);
+                              else addTag();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setTagValue('');
+                              setTagInput(false);
+                              setTagIdx(-1);
+                            }
+                          }}
+                        />
+                        {tagSuggestions.length > 0 && (
+                          <span className="tag-suggest">
+                            {tagSuggestions.map(([t, c], i) => (
+                              <button
+                                key={t}
+                                type="button"
+                                className={cn('tag-suggest-item', i === tagIdx && 'on')}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onMouseEnter={() => setTagIdx(i)}
+                                onClick={() => addTagValue(t)}
+                              >
+                                <span>{t}</span>
+                                <em>{c}</em>
+                              </button>
+                            ))}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </span>
+                )}
+                <button
+                  className="icon-btn"
+                  onClick={doUndo}
+                  disabled={preview || readingMode}
+                  title={t('撤销') + '  Ctrl+Z'}
+                >
+                  <Undo2 size={16} strokeWidth={1.75} />
+                </button>
+                <button
+                  className="icon-btn"
+                  onClick={doRedo}
+                  disabled={preview || readingMode}
+                  title={t('重做') + '  Ctrl+Y'}
+                >
+                  <Redo2 size={16} strokeWidth={1.75} />
+                </button>
+                <button
+                  className={cn('icon-btn', readingMode && 'on')}
+                  onClick={() => {
+                    if (preview) togglePreview();
+                    toggleReadingMode();
+                  }}
+                  title={t('阅读模式（只读）  Ctrl+Shift+R')}
+                  aria-pressed={readingMode}
+                >
+                  <BookOpen size={16} strokeWidth={1.75} />
+                </button>
+                <button
+                  className={cn('icon-btn', focusMode && 'on')}
+                  onClick={toggleFocus}
+                  title={t('专注模式  Ctrl+Shift+F')}
+                  aria-pressed={focusMode}
+                >
+                  <Maximize2 size={16} strokeWidth={1.75} />
+                </button>
+                <button className="icon-btn" onClick={() => void printNote(note)} title={t('打印 / 保存 PDF')}>
+                  <Printer size={16} strokeWidth={1.75} />
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
 
@@ -656,6 +703,14 @@ export function EditorPane() {
           /* 阅读预览只留笔记级操作：切回编辑、目录、导出与打印都在这里，不能把用户困在预览里 */
           <div className="format-bar fmt-preview-bar">
             <span className="fmt-actions">{noteActions}</span>
+          </div>
+        ) : readingMode ? (
+          <div className="format-bar read-bar">
+            <span className="read-flag">
+              <BookOpen size={15} strokeWidth={1.75} />
+              {t('阅读模式 · 只读')}
+            </span>
+            <span className="fmt-actions">{readActions}</span>
           </div>
         ) : (
           <FormatBar
@@ -690,7 +745,7 @@ export function EditorPane() {
               note={note}
               onChange={(content) => updateContent(note.id, content)}
               onNotice={(text) => toast(text, 'success')}
-              typewriter={typewriter && focusMode}
+              readOnly={readingMode}
               initialPos={editorPos.current}
               focusOnMount={focusEditor.current || focusNoteId === note.id}
               highlightTerms={highlightTerms}
@@ -710,7 +765,7 @@ export function EditorPane() {
               note={note}
               onChange={(content) => updateContent(note.id, content)}
               onNotice={(text) => toast(text, 'success')}
-              typewriter={typewriter && focusMode}
+              readOnly={readingMode}
               initialPos={editorPos.current}
               focusOnMount={focusEditor.current || focusNoteId === note.id}
               highlightTerms={highlightTerms}
@@ -718,7 +773,7 @@ export function EditorPane() {
           )}
         </div>
         {!isTrash && tocOpen && <TocPanel key={note.id} content={note.content} preview={preview} onClose={toggleToc} />}
-        {!isTrash && !preview && (
+        {!isTrash && !preview && !readingMode && (
           <AiChat
             noteId={note.id}
             title={note.title}
@@ -777,7 +832,7 @@ export function EditorPane() {
         <span className="foot-tip">{t('纯 Markdown 文件')}</span>
       </div>
 
-      {!isTrash && !preview && (
+      {!isTrash && !preview && !readingMode && (
         <EditorContextMenu
           onPolish={() => {
             setAiPanelOpen(true);

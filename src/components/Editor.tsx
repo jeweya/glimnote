@@ -122,8 +122,8 @@ interface Props {
   note: Note;
   onChange: (content: string) => void;
   onNotice?: (text: string) => void;
-  /** 打字机模式：输入时让光标所在行保持在编辑区垂直中央 */
-  typewriter?: boolean;
+  /** 阅读模式：源码只读，仍可滚动、选中和复制 */
+  readOnly?: boolean;
   /** 重新挂载时把光标放回这里（从预览切回编辑时用） */
   initialPos?: number;
   /** 挂载后自动聚焦编辑器（从预览切回编辑时用） */
@@ -131,27 +131,6 @@ interface Props {
   /** 从搜索结果打开时要高亮的正文关键词，不改动文档内容 */
   highlightTerms?: string[];
 }
-
-/** 把光标所在行滚到编辑区正中；用屏幕坐标换算，自动把 scroller 的留白算进去 */
-function centerOn(view: EditorView, pos: number) {
-  const scroller = view.scrollDOM;
-  const coords = view.coordsAtPos(pos);
-  if (!coords) return;
-  const rect = scroller.getBoundingClientRect();
-  const target = scroller.scrollTop + (coords.top + coords.bottom) / 2 - (rect.top + rect.height / 2);
-  const max = scroller.scrollHeight - scroller.clientHeight;
-  scroller.scrollTop = Math.max(0, Math.min(target, max));
-}
-
-const typewriterExtensions = [
-  EditorView.updateListener.of((u) => {
-    if (!u.docChanged && !u.selectionSet) return;
-    const view = u.view;
-    const pos = u.state.selection.main.head;
-    // 等 CodeMirror 本轮自身的「保持可见」滚动做完（它常在下一帧才生效），再覆盖成居中
-    requestAnimationFrame(() => requestAnimationFrame(() => centerOn(view, pos)));
-  }),
-];
 
 interface Template {
   name: string;
@@ -669,14 +648,14 @@ export function Editor({
   note,
   onChange,
   onNotice,
-  typewriter = false,
+  readOnly = false,
   initialPos = 0,
   focusOnMount = false,
   highlightTerms,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
-  const typewriterSlot = useRef(new Compartment());
+  const readOnlySlot = useRef(new Compartment());
   const noteRef = useRef(note);
   const changeRef = useRef(onChange);
   const noticeRef = useRef(onNotice);
@@ -784,6 +763,12 @@ export function Editor({
         syntaxHighlighting(mdHighlight),
         searchHitField,
         EditorView.lineWrapping,
+        readOnlySlot.current.of([
+          EditorView.editable.of(!readOnly),
+          EditorState.readOnly.of(readOnly),
+          // 只读时拦掉一切会改文档的事务，快捷键 / 输入法都绕不过去
+          EditorState.transactionFilter.of((tr) => (readOnly && tr.docChanged ? [] : tr)),
+        ]),
         EditorView.contentAttributes.of({ spellcheck: 'false' }),
         cmPlaceholder(t('开始写点什么…  选中文字可以用上方按钮加粗')),
         autocompletion({ override: [slashSource, wikiSource], activateOnTyping: true, icons: false }),
@@ -822,7 +807,6 @@ export function Editor({
           ...searchKeymap,
           indentWithTab,
         ]),
-        typewriterSlot.current.of(typewriter ? typewriterExtensions : []),
         EditorView.updateListener.of((u) => {
           if (u.docChanged) changeRef.current(u.state.doc.toString());
           if (u.focusChanged && u.view.hasFocus) setActiveView(u.view);
@@ -933,6 +917,19 @@ export function Editor({
     };
   }, [note.id]);
 
+  // 阅读模式只切换只读配置，不重建编辑器，滚动位置与选中内容都保留
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlySlot.current.reconfigure([
+        EditorView.editable.of(!readOnly),
+        EditorState.readOnly.of(readOnly),
+        EditorState.transactionFilter.of((tr) => (readOnly && tr.docChanged ? [] : tr)),
+      ]),
+    });
+  }, [readOnly]);
+
   // 关键词变化时只更新装饰，不重建编辑器，输入内容不会丢
   useEffect(() => {
     const view = viewRef.current;
@@ -944,17 +941,5 @@ export function Editor({
     });
   }, [highlightTerms]);
 
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view) return;
-    view.dispatch({
-      effects: typewriterSlot.current.reconfigure(typewriter ? typewriterExtensions : []),
-    });
-    if (typewriter) {
-      const pos = view.state.selection.main.head;
-      requestAnimationFrame(() => centerOn(view, pos));
-    }
-  }, [typewriter]);
-
-  return <div className={typewriter ? 'cm-host typewriter' : 'cm-host'} ref={hostRef} />;
+  return <div className="cm-host" ref={hostRef} />;
 }

@@ -985,37 +985,34 @@ input:focus-visible,
 .editor-head {
   flex: 0 0 auto;
   width: 100%;
-  padding: var(--sp-7) var(--sp-6) 0;
+  padding: var(--sp-3) var(--sp-6) 0;
   /* 标题跟正文左端对齐：正文列最大宽度 + 两侧内边距 */
   max-width: calc(var(--editor-measure, 66) * var(--editor-size, 16px) + 64px);
   margin: 0 auto;
 }
-.editor-head .crumb {
-  font-size: var(--fs-xs);
-  color: var(--text-3);
+/* 标题与右侧常用操作同一行：标题占满剩余宽度，标签和图标靠右 */
+.editor-title-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: var(--sp-3);
-}
-.editor-head .crumb button:hover {
-  color: var(--text-1);
-  text-decoration: underline;
+  gap: 10px;
+  margin-bottom: 2px;
 }
 .editor-title {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  width: auto;
   border: none;
   background: none;
   outline: none;
   border-radius: var(--r-sm);
-  /* 和正文里的「标题 3」一档，标题不再压过内容 */
-  font-size: var(--fs-lg);
-  font-weight: var(--fw-bold);
+  /* 比正文再轻一档：不加粗，只靠字号区分标题与正文 */
+  font-size: 15px;
+  font-weight: var(--fw-regular);
   letter-spacing: 0;
-  line-height: 1.35;
+  line-height: 1.4;
   color: var(--text-1);
   padding: 0;
-  margin-bottom: 8px;
+  margin-bottom: 0;
 }
 .editor-title:focus {
   background: var(--surface-2);
@@ -1024,22 +1021,48 @@ input:focus-visible,
   color: var(--line-strong);
 }
 
-.meta-row {
+.title-tags {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  flex-wrap: wrap;
-  padding-bottom: var(--sp-3);
-  min-height: 32px;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 46%;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
-.meta-date {
-  font-size: var(--fs-xs);
-  color: var(--text-3);
+.title-tags::-webkit-scrollbar {
+  display: none;
 }
-.meta-sep {
-  width: 1px;
-  height: 10px;
-  background: var(--line);
+.title-tags .tag-chip {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.title-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+.title-actions .icon-btn:disabled {
+  opacity: 0.38;
+  pointer-events: none;
+}
+.title-tag-host {
+  position: relative;
+  display: inline-flex;
+}
+.title-tag-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
+  z-index: 40;
+}
+.title-tag-pop .tag-suggest {
+  left: auto;
+  right: 0;
 }
 .meta-tags {
   display: flex;
@@ -1074,18 +1097,6 @@ input:focus-visible,
   border-color: var(--accent);
   color: var(--accent-text);
 }
-.tag-add {
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  padding: 1px 6px;
-  border-radius: var(--r-sm);
-  border: 1px dashed var(--line-strong);
-  height: 22px;
-}
-.tag-add:hover {
-  color: var(--accent);
-  border-color: var(--accent);
-}
 .tag-input {
   font-size: var(--fs-xs);
   border: 1px solid var(--accent);
@@ -1094,13 +1105,6 @@ input:focus-visible,
   outline: none;
   background: var(--surface);
   width: 96px;
-}
-
-.editor-actions {
-  margin-left: auto;
-  display: flex;
-  gap: 2px;
-  align-items: center;
 }
 
 .editor-body {
@@ -1134,7 +1138,7 @@ input:focus-visible,
   background: transparent;
 }
 .cm-host .cm-scroller {
-  padding: 22px 0 40% 0;
+  padding: 16px 0 40% 0;
   overflow-y: auto;
   /* 正文默认微软雅黑；界面控件仍用 --font-ui，两者互不影响 */
   font-family: var(--font-content);
@@ -1767,34 +1771,11 @@ input:focus-visible,
 .focus-mode .notelist {
   margin-left: -320px;
 }
-.focus-mode .editor-head {
-  padding-top: 46px;
-}
 .focus-mode .editor-main {
   padding: 0 56px;
 }
 .focus-mode .cm-host .cm-scroller {
-  padding-top: 32px;
-}
-
-.focus-topbar {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-3);
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  opacity: 0.35;
-  transition: opacity var(--dur-std);
-  pointer-events: none;
-}
-.focus-mode:hover .focus-topbar {
-  opacity: 0.85;
+  padding-top: 24px;
 }
 
 /* 菜单 */
