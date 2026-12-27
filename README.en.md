@@ -71,6 +71,7 @@ No cloud host to buy, no database to deploy, and no account to register with thi
 - Notes, to-dos, ideas, and AI mini-apps are all ordinary files in the repository. Open them in a file manager, back them up, or edit them with another editor at any time.
 - On desktop, tokens are encrypted with the system keychain; on the web they live only in the current session. If the repository is public, the app asks you to make it private first.
 - When the network drops, the app switches to offline mode and resumes uploading when connectivity returns. If both devices edit the same note, a **conflict copy** is kept — changes are never silently overwritten.
+- Before every commit, pending changes are checked first: if the notebook map or another important config file looks abnormal, or a large batch of notes / files is deleted or edited at once, the upload pauses and a dialog asks you to choose between keeping changes local or committing and uploading anyway — so abnormal changes never overwrite your online repository by surprise.
 - Commits are merged automatically, images are compressed automatically, and storage usage and history compaction are built in, so the Git repository does not grow out of control.
 - Locked notes and notebooks sync through the repository too: after syncing on another device, the same privacy password unlocks them without re-locking. The repository stores only a salt and hash, and note bodies remain plaintext.
 
@@ -138,9 +139,9 @@ npm run release:verify # check that app.asar ships electron-updater and matches 
 
 ### Releasing: bump the version and write release notes
 
-1. Bump the version: edit `version` in `package.json` only (or run `npm version 0.1.22 --no-git-tag-version`, which also updates `package-lock.json`). It is the single source of truth — the installer filename, app version and the version in `latest.yml` all come from it, so `build/installer.nsi` stays untouched.
-2. Write release notes: add a `## 0.1.22` section at the top of `CHANGELOG.md`, grouped under headings such as `### 新增` / `### 优化` / `### 修复` / `### 打包`. `npm run release:folder` extracts that section into `release/v0.1.22/更新说明.md` automatically.
-3. Package and publish: run `npm run release:win` (package → generate `latest.yml` → verify → archive to `release/v0.1.22/`), then upload the installer, `latest.yml` and `更新说明.md` from that folder to a GitCode Release (tag `v0.1.22`) and publish it. Then overwrite the fixed tag `latest` with the same installer and `latest.yml` (remove the old files and add the new ones) — the client reads this directory first when checking for updates.
+1. Bump the version: edit `version` in `package.json` only (or run `npm version 0.1.27 --no-git-tag-version`, which also updates `package-lock.json`). It is the single source of truth — the installer filename, app version and the version in `latest.yml` all come from it, so `build/installer.nsi` stays untouched.
+2. Write release notes: add a `## 0.1.27` section at the top of `CHANGELOG.md`, grouped under headings such as `### 新增` / `### 优化` / `### 修复` / `### 打包`. `npm run release:folder` extracts that section into `release/v0.1.27/更新说明.md` automatically.
+3. Package and publish: run `npm run release:win` (package → generate `latest.yml` → verify → archive to `release/v0.1.27/`), then upload the installer, `latest.yml` and `更新说明.md` from that folder to a GitCode Release (tag `v0.1.27`) and publish it. Then overwrite the fixed tag `latest` with the same installer and `latest.yml` (remove the old files and add the new ones) — the client reads this directory first when checking for updates.
 
 See [docs/mydoc/06-桌面端打包与发布.md](docs/mydoc/06-桌面端打包与发布.md) for the full packaging and update-feed details.
 

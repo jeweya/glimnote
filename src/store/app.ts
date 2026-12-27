@@ -51,6 +51,7 @@ import {
   saveConfig as persistConfig,
   saveToken,
   sync,
+  type ChangeGuardReport,
   type GitConfig,
 } from '../lib/git';
 import {
@@ -166,6 +167,10 @@ interface AppState {
   needsReclone: boolean;
   /** 令牌没有 workflow 权限，云端推送的工作流文件挡住了笔记同步 */
   syncBlockedByWorkflow: boolean;
+  /** 提交前风控拦下的异常改动摘要；非空时界面弹出确认框，确认前绝不提交 / 推送 */
+  changeGuard: ChangeGuardReport | null;
+  /** 用户选择「暂不上传」后记住被拦下的改动指纹：自动同步暂停，只有手动同步才会重新检查 */
+  guardHold: string | null;
   cfg: GitConfig | null;
   login: string;
   token: string;
@@ -268,7 +273,11 @@ interface AppState {
   resumeToast: (id: number) => void;
   configureGit: (cfg: GitConfig, token: string, login: string) => void;
   disconnectGit: () => void;
-  syncNow: (force?: boolean, allowLocked?: boolean) => Promise<void>;
+  syncNow: (force?: boolean, allowLocked?: boolean, opts?: { allowLargeChange?: string }) => Promise<void>;
+  /** 确认异常改动确实要上传：带上用户确认过的改动指纹立即同步一次 */
+  confirmChangeGuard: () => Promise<void>;
+  /** 暂不上传：关闭提醒并暂停自动同步，改动留在本地，等手动同步再重新检查 */
+  dismissChangeGuard: () => void;
   /** 关闭云端推送，移除工作流文件后以远端为基点重新提交，恢复笔记同步 */
   recoverSyncWithoutCloudPush: () => Promise<void>;
   markPending: () => void;
@@ -484,6 +493,8 @@ export const useApp = create<AppState>((set, get) => ({
   commitInterval: loadCommitInterval(),
   needsReclone: false,
   syncBlockedByWorkflow: false,
+  changeGuard: null,
+  guardHold: null,
   cfg: loadConfig(),
   login: localStorage.getItem('glimnote.login') || '',
   token: loadToken(),
@@ -1911,7 +1922,7 @@ export const useApp = create<AppState>((set, get) => ({
     clearRetry();
     log('sync', 'info', `已配置仓库 · ${cfg.provider} · 分支 ${cfg.branch}`);
     // 重新保存令牌后可能已经补上了 workflow 权限，清掉旧的阻断提示
-    set({ cfg, token, login, syncState: 'pending', syncBlockedByWorkflow: false });
+    set({ cfg, token, login, syncState: 'pending', syncBlockedByWorkflow: false, changeGuard: null, guardHold: null });
   },
 
   disconnectGit() {
@@ -1926,7 +1937,7 @@ export const useApp = create<AppState>((set, get) => ({
     retryAttempt = 0;
     clearRetry();
     log('sync', 'info', '已断开云端连接');
-    set({ cfg: null, token: '', login: '', syncState: 'local', syncBlockedByWorkflow: false });
+    set({ cfg: null, token: '', login: '', syncState: 'local', syncBlockedByWorkflow: false, changeGuard: null, guardHold: null });
   },
 
   markPending() {
@@ -1989,11 +2000,14 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 
-  async syncNow(force = false, allowLocked = false) {
+  async syncNow(force = false, allowLocked = false, opts: { allowLargeChange?: string } = {}) {
     const { cfg, token, login } = get();
     clearRetry();
     // 手动/强制同步是用户重新发起，给满一轮重试预算；自动同步则沿用计数，避免无限重试
     if (force) retryAttempt = 0;
+    // 异常改动正在等用户确认（弹窗开着）或用户已选择「暂不上传」时，自动同步不再反复发起：
+    // 只有用户手动同步（force）才会重新审查，避免弹窗被焦点切换 / 定时器反复触发。
+    if (!force && (get().changeGuard || get().guardHold)) return;
     // 锁屏时不做任何云端往来：密码还没输入，不该动数据。
     // 退出程序是例外：界面已经锁着也要把未推送的改动交上去，否则最后一次改动会一直等下次启动。
     if (get().locked && !allowLocked) return;
@@ -2035,7 +2049,7 @@ export const useApp = create<AppState>((set, get) => ({
         token,
         login,
         `note: 自动保存 ${new Date().toLocaleString('zh-CN', { hour12: false })}`,
-        { force },
+        { force, allowLargeChange: opts.allowLargeChange },
       );
 
       // 未到自动提交间隔：内容已经写盘，等下一次到点再合并提交，不刷 Git 历史
@@ -2045,13 +2059,16 @@ export const useApp = create<AppState>((set, get) => ({
         set({
           syncState: 'pending',
           syncMessage: `已保存到本机，约 ${mins} 分钟后自动上传（想马上上传可点「立即同步」）`,
+          changeGuard: null,
+          guardHold: null,
         });
         log('sync', 'info', `未到自动提交间隔，${mins} 分钟后再提交`);
         return;
       }
 
-      retryAttempt = 0;
       await get().refresh();
+      // 刷新成功后才清零重试计数：否则刷新里抛错会把计数清零并无限快速重试
+      retryAttempt = 0;
       localStorage.removeItem(PENDING_KEY);
       log(
         'sync',
@@ -2067,6 +2084,8 @@ export const useApp = create<AppState>((set, get) => ({
           syncAt: new Date().toISOString(),
           syncMessage: `已保留 ${res.conflicts.length} 份冲突副本`,
           syncBlockedByWorkflow: false,
+          changeGuard: null,
+          guardHold: null,
         });
         get().toast(
           `另一台设备改过${label}，已保留冲突副本，两边内容都在`,
@@ -2091,12 +2110,27 @@ export const useApp = create<AppState>((set, get) => ({
         syncMessage: res.pushed ? '已推送' : '已是最新',
         needsReclone: false,
         syncBlockedByWorkflow: false,
+        changeGuard: null,
+        guardHold: null,
       });
     } catch (e) {
       const err = e as GitError;
       // 把原始报错也写进日志：翻译后的中文适合展示，但排查 GitHub 的 200+拒绝这类问题得看原文
       const detail = errorDetail(err);
       log('sync', 'error', detail ? `${errorText(err)} · ${detail}` : errorText(err));
+      if (err.code === 'LARGE_CHANGE') {
+        // 提交前风控拦下：什么都没提交、没推送。不自动重试，交给弹窗让用户明确选择
+        retryAttempt = 0;
+        const report = (err.payload as ChangeGuardReport | undefined) || null;
+        if (report) {
+          set({ syncState: 'pending', syncMessage: '检测到异常改动，已暂停上传，等待确认', changeGuard: report, guardHold: null });
+        } else {
+          set({ syncState: 'error', syncMessage: err.message, changeGuard: null, guardHold: null });
+        }
+        return;
+      }
+      // 不是「等待确认」的错误：清掉确认框 / 暂缓标记，避免停留在已过期的提醒上
+      if (get().changeGuard || get().guardHold) set({ changeGuard: null, guardHold: null });
       if (err.code === 'HISTORY_REWRITTEN') {
         set({ syncState: 'error', syncMessage: err.message, needsReclone: true });
         return;
@@ -2141,6 +2175,30 @@ export const useApp = create<AppState>((set, get) => ({
         syncMessage: `${err.message} · ${wait}后自动重试`,
       });
     }
+  },
+
+  async confirmChangeGuard() {
+    const report = get().changeGuard;
+    if (!report) return;
+    if (get().syncState === 'syncing') return;
+    // 不清掉 changeGuard：弹窗据此在同步期间显示「正在提交…」；提交成功或其它错误会自动清掉。
+    // 只放行用户刚看过的那一份改动（指纹一致才跳过风控），内容又变了会重新弹窗。
+    log('sync', 'warn', `用户确认仍然上传异常改动 · 指纹 ${report.fingerprint}`);
+    await get().syncNow(true, false, { allowLargeChange: report.fingerprint });
+  },
+
+  dismissChangeGuard() {
+    const report = get().changeGuard;
+    if (!report) return;
+    // 暂不上传：记下被拦下的改动指纹并暂停自动同步，改动留在本地；
+    // 等用户改完内容手动点「立即同步」时再重新审查一次。
+    set({
+      changeGuard: null,
+      guardHold: report.fingerprint,
+      syncState: 'pending',
+      syncMessage: '检测到异常改动，已暂停自动上传；修改后手动点「立即同步」可重新检查',
+    });
+    log('sync', 'warn', '用户选择暂不上传异常改动，自动同步暂停直到手动重新检查');
   },
 
   async recoverSyncWithoutCloudPush() {

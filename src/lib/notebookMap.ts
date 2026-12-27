@@ -50,6 +50,24 @@ let entries: NotebookEntry[] | null = null;
 let loading: Promise<void> | null = null;
 let writeChain: Promise<void> = Promise.resolve();
 
+/**
+ * 只存在于内存的临时记录：磁盘上有 nb-xxxxxxxx 目录，但映射表里还没有对应记录。
+ * 它们绝不能写进 .glimnote/notebooks.json —— 一旦把猜测落盘并同步，别的设备会把它
+ * 当成真的笔记本；等真名记录到达，仓库里就同时存在「未命名-xxxx」和真名两套记录，
+ * 越同步越乱（新电脑重装 / 旧版本覆盖映射表时最容易触发）。
+ */
+let provisionalIds = new Set<string>();
+
+/** 从 Git 历史找回被覆盖的映射表的加载器（由 git.ts 注册，避免循环依赖） */
+export type NotebookHistoryLoader = () => Promise<unknown[] | null>;
+let historyLoader: NotebookHistoryLoader | null = null;
+const recoveryMisses = new Set<string>();
+
+export function setNotebookMapHistoryLoader(fn: NotebookHistoryLoader | null) {
+  historyLoader = fn;
+  recoveryMisses.clear();
+}
+
 function mapFile() {
   return `${META_DIR}/notebooks.json`;
 }
@@ -128,6 +146,129 @@ function liveEntries(list = entries || []) {
   return list.filter((e) => !e.deletedAt);
 }
 
+/**
+ * 同一条记录出现两个版本时谁说了算：
+ * - 真实（非 legacy）记录压过猜测记录，哪怕猜测记录更新时间更晚。旧版 reconcile
+ *   给 nb- 目录造的「未命名-xxxx」记录只是没读到真名时的占位，不能因为看到得晚
+ *   就把真名盖掉；用户删除重复的「未命名」留下的墓碑也不该把真实笔记本删掉。
+ * - 都是同类记录时以 updatedAt 较新的为准，时间相同用内容做稳定兜底，保证收敛。
+ */
+function preferEntry(a: NotebookEntry, b: NotebookEntry): NotebookEntry {
+  if (Boolean(a.legacy) !== Boolean(b.legacy)) return a.legacy ? b : a;
+  const ta = a.updatedAt || '';
+  const tb = b.updatedAt || '';
+  if (ta !== tb) return ta > tb ? a : b;
+  return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
+}
+
+/** 与顺序无关的内容指纹：用来判断一次规范化是否真的改动了映射表 */
+function signature(list: NotebookEntry[]) {
+  return list
+    .map((e) => JSON.stringify(cloneEntry(e)))
+    .sort()
+    .join('\n');
+}
+
+/** 按 oldId → newId 把记录与 parentId 一起改道（最多追 8 跳，防止坏数据成环） */
+function applyIdRemap(list: NotebookEntry[], remap: Map<string, string>) {
+  if (!remap.size) return;
+  const resolve = (id: string) => {
+    let cur = id;
+    const seen = new Set<string>([cur]);
+    for (let i = 0; i < 8; i += 1) {
+      const next = remap.get(cur);
+      if (!next || next === cur || seen.has(next)) break;
+      cur = next;
+      seen.add(cur);
+    }
+    return cur;
+  };
+  for (const e of list) {
+    e.id = resolve(e.id);
+    if (e.parentId) e.parentId = resolve(e.parentId);
+  }
+}
+
+/**
+ * 把映射表整理成「各设备怎么合并都会得到同一份」的样子：
+ * - 旧版 reconcile 给 nb- 目录造的猜测记录（随机 id + seg 是真实目录名）把 id 改回
+ *   目录名，让它和真正的 ID 记录落在同一个 id 上，再由 preferEntry 决出真实记录；
+ * - 同一个 id、同一条物理路径只留一条记录，被丢弃记录的子记录改挂到留下的那条；
+ * - 指向不存在父记录的 parentId 置空，父链成环的直接断开。
+ * 幂等：重复执行结果不变，所以可以放心在启动时和每次合并 Git 映射表时调用。
+ */
+function normalizeEntries(input: NotebookEntry[]): NotebookEntry[] {
+  let list = input.map(cloneEntry);
+  for (let round = 0; round < 8; round += 1) {
+    const before = signature(list);
+
+    // 1) 猜测记录的 id 改回目录名，和真实 ID 记录对齐
+    const dirRemap = new Map<string, string>();
+    for (const e of list) {
+      if (e.legacy && ID_RE.test(e.seg) && e.id !== e.seg && !dirRemap.has(e.id)) {
+        dirRemap.set(e.id, e.seg);
+      }
+    }
+    if (dirRemap.size) applyIdRemap(list, dirRemap);
+
+    // 2) 同 id 只留一条
+    const byId = new Map<string, NotebookEntry>();
+    for (const e of list) {
+      const prev = byId.get(e.id);
+      byId.set(e.id, prev ? preferEntry(e, prev) : e);
+    }
+    list = [...byId.values()];
+
+    // 3) 同一条物理路径上只留一条存活记录：ID 记录优先，其次较新的
+    const byPath = new Map<string, NotebookEntry>();
+    const pathRemap = new Map<string, string>();
+    const losers = new Set<NotebookEntry>();
+    for (const e of list) {
+      if (e.deletedAt) continue;
+      const key = physicalPathOf(e, list);
+      const prev = byPath.get(key);
+      if (!prev) {
+        byPath.set(key, e);
+        continue;
+      }
+      const win = preferEntry(e, prev);
+      const lose = win === e ? prev : e;
+      byPath.set(key, win);
+      losers.add(lose);
+      if (lose.id !== win.id) pathRemap.set(lose.id, win.id);
+    }
+    if (losers.size) {
+      list = list.filter((e) => !losers.has(e));
+      if (pathRemap.size) applyIdRemap(list, pathRemap);
+    }
+
+    // 4) 断掉的父记录 / 自指 / 父链成环
+    const mapById = new Map(list.map((e) => [e.id, e]));
+    for (const e of list) {
+      if (!e.parentId) continue;
+      if (e.parentId === e.id || !mapById.has(e.parentId)) {
+        e.parentId = null;
+        continue;
+      }
+      const seen = new Set<string>();
+      let cur: NotebookEntry | undefined = e;
+      let guard = 0;
+      while (cur && guard <= list.length + 1) {
+        if (seen.has(cur.id)) {
+          if (cur.id === e.id) e.parentId = null;
+          break;
+        }
+        seen.add(cur.id);
+        cur = cur.parentId ? mapById.get(cur.parentId) : undefined;
+        guard += 1;
+      }
+    }
+
+    if (signature(list) === before) break;
+  }
+  return list.sort((a, b) => a.id.localeCompare(b.id));
+}
+
 function findByDisplay(display: string, list = entries || []) {
   const clean = normalizePath(display);
   if (!clean) return null;
@@ -160,7 +301,9 @@ async function readMap(): Promise<{ entries: NotebookEntry[]; existed: boolean }
 }
 
 function serialize(list: NotebookEntry[]) {
-  const sorted = [...list].sort((a, b) => a.id.localeCompare(b.id));
+  // 只在内存里的猜测记录绝不写进文件：它们随 Git 同步出去就会变成别的设备上
+  // 挥之不去的「未命名-xxxx」，把同一批笔记拆成两份
+  const sorted = list.filter((e) => !provisionalIds.has(e.id)).sort((a, b) => a.id.localeCompare(b.id));
   return JSON.stringify(
     {
       schemaVersion: SCHEMA_VERSION,
@@ -193,57 +336,112 @@ export async function saveNotebookMap(): Promise<void> {
 }
 
 /**
- * 把磁盘上真实存在、但映射表里没有的目录补登记成 legacy。
+ * 把磁盘上真实存在、但映射表里没有的目录补登记，并整理整张映射表。
  *
- * 旧版本、MCP、手动拷进仓库的笔记都可能是这种情况；补登记之后侧栏看到的是
- * 可读目录名，而不是一串 nb-xxxx。反过来，legacy 目录如果已经从磁盘消失，
- * 说明它在别处被改名或删除，记录也一并丢掉，避免留下空壳笔记本。
- * ID 目录即使暂时不存在也保留：空的 ID 笔记本不会跟着 Git 同步，
- * 另一台设备上还没建目录时也应该照常显示。
+ * 旧版本、MCP、手动拷进仓库的笔记都可能是这种情况；可读目录名补登记成 legacy
+ * 之后侧栏看到的就是目录名。反过来，legacy 目录如果已经从磁盘消失，说明它在
+ * 别处被改名或删除，记录也一并丢掉，避免留下空壳笔记本。ID 目录即使暂时不
+ * 存在也保留：空的 ID 笔记本不会跟着 Git 同步，另一台设备上还没建目录时也应该
+ * 照常显示。
+ *
+ * 只有 nb-xxxxxxxx 目录却没有对应记录时（映射表还没同步下来、被旧版本覆盖了），
+ * 只给它一条内存里的临时记录（provisional），绝不写进映射表——猜测一旦落盘并
+ * 同步，就会在每台设备上长出「未命名-xxxx」的重复笔记本。
+ *
+ * recovered 是从 Git 历史里找回的真实记录：只在本地没有真实记录（或只有 legacy
+ * 猜测）时补上，并且只收编磁盘上确实有目录的（以及它们在历史里的祖先），
+ * 避免把早已删除的旧笔记本复活出来。
  */
-function reconcile(list: NotebookEntry[], diskDirs: string[]): { entries: NotebookEntry[]; changed: boolean } {
-  const out = list.map(cloneEntry);
-  let changed = out.length !== list.length;
+function reconcile(
+  list: NotebookEntry[],
+  diskDirs: string[],
+  recovered: NotebookEntry[] = [],
+): { entries: NotebookEntry[]; changed: boolean; provisional: Set<string> } {
+  const before = signature(list);
+  const work = list.map(cloneEntry);
+
+  if (recovered.length) {
+    const want = new Set(
+      diskDirs.map((d) => d.split('/').pop() || '').filter((raw) => ID_RE.test(raw)),
+    );
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const r of recovered) {
+        if (want.has(r.id) && r.parentId && !want.has(r.parentId)) {
+          want.add(r.parentId);
+          grew = true;
+        }
+      }
+    }
+    const position = new Map(work.map((e, i) => [e.id, i]));
+    for (const r of recovered) {
+      if (!want.has(r.id)) continue;
+      if (!ID_RE.test(r.id) || r.seg !== r.id || r.legacy || r.deletedAt) continue;
+      const at = position.get(r.id);
+      if (at !== undefined && !work[at].legacy) continue;
+      const real: NotebookEntry = { ...cloneEntry(r), legacy: false };
+      delete real.deletedAt;
+      if (at !== undefined) {
+        work[at] = real;
+      } else {
+        position.set(r.id, work.length);
+        work.push(real);
+      }
+    }
+  }
+
+  let out = normalizeEntries(work);
   const diskSet = new Set(diskDirs);
-  const kept = out.filter((e) => {
+  const surviving = out.filter((e) => {
     if (e.deletedAt || !e.legacy) return true;
     return diskSet.has(physicalPathOf(e, out));
   });
-  if (kept.length !== out.length) changed = true;
+  if (surviving.length !== out.length) out = normalizeEntries(surviving);
 
-  // 映射表比目录晚到（例如首次同步前先扫到了 nb- 目录）时，会先给目录登记一条
-  // legacy「未命名」。真正的 ID 记录到达后，同一条物理路径上两条记录会打架：
-  // 只保留 ID 记录，否则侧栏会同时出现「未命名」和真名，笔记归到哪边看运气。
-  const liveIdPhysical = new Set(
-    kept.filter((e) => !e.legacy && !e.deletedAt).map((e) => physicalPathOf(e, kept)),
-  );
-  const deduped = kept.filter(
-    (e) => e.deletedAt || !e.legacy || !liveIdPhysical.has(physicalPathOf(e, kept)),
-  );
-  if (deduped.length !== kept.length) changed = true;
-
-  const hasPhysical = (dir: string) => liveEntries(deduped).some((e) => physicalPathOf(e, deduped) === dir);
+  const provisional = new Set<string>();
+  const liveNow = () => liveEntries(out);
+  const hasPhysical = (dir: string) => liveNow().some((e) => physicalPathOf(e, out) === dir);
+  // 已经留下删除墓碑的物理路径不再重新登记：删掉笔记本后别的设备上残留的空目录
+  // 不该让它以「未命名」的身份复活
+  const tombPhysical = new Set(out.filter((e) => e.deletedAt).map((e) => physicalPathOf(e, out)));
   const sorted = [...diskDirs].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
   for (const dir of sorted) {
-    if (hasPhysical(dir)) continue;
+    if (hasPhysical(dir) || tombPhysical.has(dir)) continue;
     const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
-    const parent = parentDir ? liveEntries(deduped).find((e) => physicalPathOf(e, deduped) === parentDir) : null;
+    const parent = parentDir ? liveNow().find((e) => physicalPathOf(e, out) === parentDir) : null;
     const rawName = dir.split('/').pop() || dir;
-    // 只有 ID 目录却没有映射表（例如映射文件还没同步下来）：先显示成未命名，
-    // 等映射表到达后会自动恢复成真正的名字。
-    // 带一小段 ID 后缀：同时有多个未登记目录时不至于全都叫同一个名字
-    const name = ID_RE.test(rawName) ? `未命名-${rawName.slice(-4)}` : rawName;
-    deduped.push({
-      id: newId(deduped),
-      name,
+    if (ID_RE.test(rawName)) {
+      // 有 nb- 目录却没有映射记录（映射表还没同步下来、被旧版本覆盖了……）：
+      // 先放内存里显示成未命名，等真实记录到达后自动恢复成真正的名字。
+      // 不标记 changed、不落盘。
+      const taken = new Set(out.flatMap((e) => [e.id, e.seg]));
+      const id = taken.has(rawName) ? newId(out) : rawName;
+      out.push({
+        id,
+        name: `未命名-${rawName.slice(-4)}`,
+        parentId: parent ? parent.id : null,
+        seg: rawName,
+        legacy: true,
+        updatedAt: nowIso(),
+      });
+      provisional.add(id);
+      continue;
+    }
+    // 可读目录名（旧版本 / 手动拷进来的笔记）仍然按 legacy 登记并落盘
+    out.push({
+      id: newId(out),
+      name: rawName,
       parentId: parent ? parent.id : null,
       seg: rawName,
       legacy: true,
       updatedAt: nowIso(),
     });
-    changed = true;
   }
-  return { entries: deduped, changed };
+
+  const persisted = out.filter((e) => !provisional.has(e.id));
+  const changed = signature(persisted) !== before;
+  return { entries: out, changed, provisional };
 }
 
 export async function ensureNotebookMap(force = false): Promise<void> {
@@ -263,8 +461,34 @@ export async function ensureNotebookMap(force = false): Promise<void> {
     }
     const diskDirs = await scanPhysicalDirs(NOTES).catch(() => [] as string[]);
     const local = await readMap();
-    const merged = reconcile(local.entries, diskDirs);
+
+    // 映射表比磁盘「晚到」：有 nb- 目录，但本地映射表里没有对应 ID 记录（新电脑还没
+    // 同步到映射表、映射表被旧版本覆盖了……）。先从 Git 历史里把真实记录找回来。
+    const covered = new Set(
+      liveEntries(local.entries)
+        .filter((e) => !e.legacy)
+        .map((e) => physicalPathOf(e, local.entries)),
+    );
+    const orphans = diskDirs.filter((dir) => {
+      const raw = dir.split('/').pop() || dir;
+      return ID_RE.test(raw) && !covered.has(dir);
+    });
+    let recovered: NotebookEntry[] = [];
+    if (orphans.length && historyLoader) {
+      const key = [...orphans].sort().join('|');
+      if (!recoveryMisses.has(key)) {
+        const rows = await historyLoader().catch(() => null);
+        if (rows) {
+          recovered = rows.filter(isValidEntry).map(cloneEntry);
+          // 历史读得到但没有可用的真实记录：同一批目录不再反复回查
+          if (!recovered.length) recoveryMisses.add(key);
+        }
+      }
+    }
+
+    const merged = reconcile(local.entries, diskDirs, recovered);
     entries = merged.entries;
+    provisionalIds = merged.provisional;
     if (merged.changed || !local.existed) await saveNotebookMap();
     // ID 笔记本以映射表为准：目录被误删（或旧版本搬目录时清掉了空父目录）时
     // 在本机补回来，本地文件夹和侧栏都应继续看得到这个空笔记本。
@@ -298,12 +522,30 @@ export function notebookOfNotePath(noteRelPath: string): string | null {
   return hit ? displayPathOf(hit, entries!) : null;
 }
 
+/** 用户明确操作到一条临时猜测记录时，把它（连同父链）收编为正式记录，之后可以正常落盘 */
+function adoptEntry(entry: NotebookEntry) {
+  provisionalIds.delete(entry.id);
+}
+
+function adoptChain(entry: NotebookEntry | null, list = entries || []) {
+  if (!entry) return;
+  const byId = new Map(list.map((e) => [e.id, e]));
+  let cur: NotebookEntry | undefined = entry;
+  let guard = 0;
+  while (cur && guard < 64) {
+    provisionalIds.delete(cur.id);
+    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    guard += 1;
+  }
+}
+
 function ensureChain(display: string, list: NotebookEntry[]) {
   const segs = normalizePath(display).split('/').filter(Boolean);
   let parentId: string | null = null;
   let prefix = '';
   let leaf: NotebookEntry | null = null;
   let changed = false;
+  const hits: NotebookEntry[] = [];
   for (const name of segs) {
     prefix = prefix ? `${prefix}/${name}` : name;
     let hit = findByDisplay(prefix, list);
@@ -320,9 +562,13 @@ function ensureChain(display: string, list: NotebookEntry[]) {
       list.push(hit);
       changed = true;
     }
+    hits.push(hit);
     parentId = hit.id;
     leaf = hit;
   }
+  // 新笔记挂在一条只在内存里的猜测记录下面时，整条父链要跟着落盘，
+  // 否则下次读映射表时找不到父记录，子笔记本会被挪到根目录
+  if (changed) for (const h of hits) adoptChain(h, list);
   return { entry: leaf, changed };
 }
 
@@ -413,6 +659,8 @@ async function relocateDir(fromRel: string, toRel: string) {
 /** 旧目录升级成 ID 目录：只改自己这一层，子目录跟着父目录一起搬走 */
 async function promoteEntry(entry: NotebookEntry) {
   if (!entry.legacy) return;
+  // 用户主动改名 / 升级一条临时猜测记录：收编它和父链，让这条改动真正落盘
+  adoptChain(entry, entries!);
   const oldPhysical = physicalPathOf(entry, entries!);
   entry.seg = entry.id;
   entry.legacy = false;
@@ -446,6 +694,8 @@ export async function renameNotebookPath(oldPath: string, newPath: string): Prom
   const currentPhysical = physicalPathOf(entry, entries!);
   if (targetParent !== currentParent) {
     const parent = targetParent ? ensureChain(targetParent, entries!).entry : null;
+    // 目标父路径要是临时猜测记录，收编后记录才能一起落盘
+    if (parent) adoptChain(parent, entries!);
     entry.parentId = parent ? parent.id : null;
     changed = true;
   }
@@ -482,6 +732,8 @@ export async function deleteNotebookPath(displayPath: string): Promise<void> {
   const at = nowIso();
   for (const e of entries!) {
     if (!ids.has(e.id)) continue;
+    // 删掉的可能是只在内存里的猜测记录：先收编，墓碑才能落盘，删完不会又冒出来
+    adoptEntry(e);
     e.deletedAt = at;
     e.updatedAt = at;
   }
@@ -499,7 +751,8 @@ export async function deleteNotebookPath(displayPath: string): Promise<void> {
 export async function migrateLegacyNotebooks(): Promise<number> {
   await ensureNotebookMap(true);
   const list = entries!
-    .filter((e) => e.legacy && !e.deletedAt)
+    // 只在内存里的猜测记录本来就是 nb- 目录，没有可升级的旧目录，也不该借此落盘
+    .filter((e) => e.legacy && !e.deletedAt && !provisionalIds.has(e.id))
     .slice()
     .sort((a, b) => displayPathOf(a, entries!).split('/').length - displayPathOf(b, entries!).split('/').length);
   let count = 0;
@@ -522,6 +775,7 @@ export async function migrateLegacyNotebooks(): Promise<number> {
       }
       // 旧记录改用目标记录的目录段：它的子笔记本计算物理路径时会跟着落到 ID 目录里，
       // 不会再去旧名字目录下新建一个空目录。
+      adoptEntry(entry);
       entry.seg = target.seg;
       entry.deletedAt = nowIso();
       entry.updatedAt = nowIso();
@@ -548,32 +802,28 @@ function parseMapText(raw: string): NotebookEntry[] | null {
   }
 }
 
-/** 两边都有的记录以 updatedAt 较新的为准；时间相同用内容做稳定兜底，保证各设备收敛 */
+/**
+ * 合并两边的映射表：同一条记录按 preferEntry 决出胜者（真实记录压过「未命名」猜测，
+ * 同类以 updatedAt 较新的为准），合并结果再过一遍 normalizeEntries。
+ *
+ * 这样即使某台设备（旧版本、映射表被覆盖）往仓库写了「未命名-xxxx」的猜测记录，
+ * 和真实记录合并时也会被直接丢掉，而不是被并集原样保留、再同步回所有设备。
+ */
 export function mergeNotebookJson(ours: string, theirs: string): string | null {
   const a = parseMapText(ours);
   const b = parseMapText(theirs);
   if (!a || !b) return null;
   const map = new Map<string, NotebookEntry>();
-  for (const entry of a) map.set(entry.id, entry);
-  for (const entry of b) {
+  for (const entry of [...a, ...b]) {
     const prev = map.get(entry.id);
-    if (!prev) {
-      map.set(entry.id, entry);
-      continue;
-    }
-    if ((entry.updatedAt || '') !== (prev.updatedAt || '')) {
-      map.set(entry.id, (entry.updatedAt || '') > (prev.updatedAt || '') ? entry : prev);
-      continue;
-    }
-    const ea = JSON.stringify(entry);
-    const pb = JSON.stringify(prev);
-    map.set(entry.id, ea >= pb ? entry : prev);
+    map.set(entry.id, prev ? preferEntry(entry, prev) : entry);
   }
+  const merged = normalizeEntries([...map.values()]);
   return JSON.stringify(
     {
       schemaVersion: SCHEMA_VERSION,
       updatedAt: nowIso(),
-      entries: [...map.values()].sort((x, y) => x.id.localeCompare(y.id)),
+      entries: merged,
     },
     null,
     2,

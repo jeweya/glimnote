@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Sparkles } from 'lucide-react';
 import { useApp } from './store/app';
 import { visibleNotes } from './lib/view';
@@ -7,6 +7,7 @@ import { canCommitNow } from './lib/git';
 import { SHORTCUTS, loadBindings, matchCombo } from './lib/shortcuts';
 import * as repo from './lib/repo';
 import { desktop, type MainOpenTarget } from './lib/desktop';
+import { log } from './lib/log';
 import { getActiveView } from './lib/editorBridge';
 import { isNoteWindow } from './lib/windowMode';
 import { snoozeReminder } from './lib/reminders';
@@ -33,11 +34,16 @@ import { CloudPushAutoSync } from './components/CloudPushAutoSync';
 import { PrivacyAutoSync } from './components/PrivacyAutoSync';
 import { UpdateDialog } from './components/UpdateDialog';
 import { PrivacyDialog } from './components/PrivacyDialog';
+import { ResetAppDialog } from './components/ResetAppDialog';
+import { SyncGuardDialog } from './components/SyncGuardDialog';
 import { usePrivacy } from './store/privacy';
 import { useHome } from './store/home';
 import { useLang, useT } from './lib/i18n';
 
 let started = false;
+
+/** 启动超过这个时间仍没就绪，就在启动页上给出自救入口，免得一直转圈 */
+const STARTUP_TIMEOUT_MS = 10_000;
 
 const detachedWindow = isNoteWindow;
 
@@ -70,6 +76,46 @@ function Splash() {
   );
 }
 
+/**
+ * 启动卡住 / 初始化报错时的自救页。
+ * 复用渲染层崩溃页的样式（error.css），三个出口：重新加载界面、重置应用（带确认）、打开日志目录。
+ * 笔记本身是普通 Markdown 文件，重置应用只清本机设置，不会动到它们。
+ */
+function StartupProblem({ detail, timedOut }: { detail: string; timedOut: boolean }) {
+  const t = useT();
+  const [confirmReset, setConfirmReset] = useState(false);
+  const bridge = desktop();
+  return (
+    <div className="crash-screen">
+      <div className="crash-card">
+        <div className="crash-mark">{t('萤')}</div>
+        <h1>{t('打开笔记本时遇到了问题')}</h1>
+        <p>
+          {timedOut
+            ? t('打开笔记本用时比平时久很多，界面可能卡住了。可以先重新加载界面；如果还是打不开，再重置本机配置。')
+            : t('打开笔记本时出错了。笔记都保存在本地的 Markdown 文件里，没有丢失。可以先重新加载界面；如果还是打不开，再重置本机配置。')}
+        </p>
+        {detail && <pre className="crash-detail">{detail}</pre>}
+        <div className="crash-actions">
+          <button type="button" className="crash-primary" onClick={() => location.reload()}>
+            {t('重新加载界面')}
+          </button>
+          <button type="button" onClick={() => setConfirmReset(true)}>
+            {t('重置应用')}
+          </button>
+          {bridge?.openLogFolder && (
+            <button type="button" onClick={() => void bridge.openLogFolder?.()}>
+              {t('打开日志目录')}
+            </button>
+          )}
+        </div>
+        <p className="crash-hint">{t('重置只清空同步连接、密码与偏好，不会删除笔记；重置后重新连接 Git 仓库即可。')}</p>
+      </div>
+      <ResetAppDialog open={confirmReset} onClose={() => setConfirmReset(false)} />
+    </div>
+  );
+}
+
 export default function App() {
   const t = useT();
   const lang = useLang();
@@ -84,13 +130,34 @@ export default function App() {
   const token = useApp((s) => s.token);
   const syncInterval = useApp((s) => s.syncInterval);
   const locked = useApp((s) => s.locked);
+  // 启动报错信息 / 启动是否已经慢到像卡住：用于在启动页给出自救按钮，而不是一直转圈
+  const [initError, setInitError] = useState('');
+  const [startupSlow, setStartupSlow] = useState(false);
 
   useEffect(() => {
     // 锁着的时候先别读仓库、别自动同步：解锁后再启动，避免密码还没输就先拉了一轮数据
     if (started || locked) return;
     started = true;
-    void init();
+    setInitError('');
+    void init().catch((err) => {
+      const message = err instanceof Error ? err.message || err.name : String(err || '');
+      log('app', 'error', `启动失败：${message || '未知错误'}`);
+      // 已经进了主界面就不打扰；只有还停在启动页时才展示恢复界面
+      if (!useApp.getState().ready) setInitError(message || '未知错误');
+    });
   }, [init, locked]);
+
+  // 初始化一直没结束（比如某个底层调用挂住）时，到点把启动页换成恢复界面；之后若能成功就绪会自动切回主界面
+  useEffect(() => {
+    if (ready || locked) {
+      setStartupSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!useApp.getState().ready) setStartupSlow(true);
+    }, STARTUP_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [ready, locked]);
 
   // 隐私解锁只在当前这篇笔记 / 这个页面内有效：切到别的笔记或页面就自动重新上锁
   useEffect(() => {
@@ -446,7 +513,10 @@ export default function App() {
           /* 落盘失败也要继续上锁，内容仍在内存里，下次交互会重试 */
         }
         const now = useApp.getState();
-        if (now.cfg && now.token && now.syncState === 'pending') void now.syncNow(true);
+        // 有异常改动正在等确认 / 已被暂缓时不上传：自动同步已经暂停，别在锁屏前把弹窗再勾出来
+        if (now.cfg && now.token && now.syncState === 'pending' && !now.changeGuard && !now.guardHold) {
+          void now.syncNow(true);
+        }
         now.lockNow();
       })();
     });
@@ -464,7 +534,9 @@ export default function App() {
         try {
           commitActiveEditor();
           await Promise.race([s.flushPendingWrites(), new Promise((r) => setTimeout(r, 800))]);
-          if (s.cfg && s.token) {
+          const fresh = useApp.getState();
+          // 异常改动还没被用户确认 / 已被暂缓时不提交，安静退出：改动都在本地，下次启动再提醒
+          if (s.cfg && s.token && !fresh.changeGuard && !fresh.guardHold) {
             await Promise.race([s.syncNow(true, true), new Promise((r) => setTimeout(r, 2500))]);
           }
         } catch {
@@ -516,7 +588,13 @@ export default function App() {
       </>
     );
   }
-  if (!ready) return <Splash />;
+  if (!ready) {
+    if (initError) return <StartupProblem detail={initError} timedOut={false} />;
+    if (startupSlow) {
+      return <StartupProblem detail={t('启动超时：等待超过 10 秒仍未完成')} timedOut />;
+    }
+    return <Splash />;
+  }
 
   // 单篇窗口只有一篇文章，不要侧栏和列表，把宽度留给正文
   if (detachedWindow) {
@@ -570,6 +648,7 @@ export default function App() {
       <PrivacyAutoSync />
       <PrivacyDialog />
       <UpdateDialog />
+      <SyncGuardDialog />
       <Toasts />
     </div>
   );

@@ -71,6 +71,7 @@
 - 笔记、待办、灵感、AI 小应用都是仓库里的普通文件，随时可以用资源管理器打开、备份，或用别的编辑器修改。
 - 桌面端 Token 用系统密钥加密保存，网页端只放在当前会话；发现仓库是公开的会先提醒改为私有。
 - 断网自动转入离线，恢复后继续上传；两端改到同一篇笔记时保留「冲突副本」，绝不静默覆盖。
+- 每次提交前先检查即将上传的改动：笔记本映射表或其他重要配置异常、一次删掉大量笔记 / 文件时，暂停上传并弹窗确认，由你决定「暂不上传」还是「仍然提交并上传」，避免异常改动直接覆盖线上仓库。
 - 提交自动合并、图片自动压缩、容量明细与历史压缩，尽量不让 Git 仓库被撑大。
 - 加锁的笔记与笔记本记录也随仓库同步：换一台设备同步后，同一个隐私密码就能直接解锁，不用重新加锁；仓库里只有盐和哈希，正文仍然是明文。
 
@@ -138,9 +139,9 @@ npm run release:verify # 校验 app.asar 是否带自动更新组件、与 lates
 
 ### 发版：改版本号与写更新说明
 
-1. 改版本号：只改 `package.json` 的 `version`（推荐 `npm version 0.1.22 --no-git-tag-version`，会同时更新 `package-lock.json`）。这是唯一来源，安装包文件名、程序版本和 `latest.yml` 里的版本号都从这里取，`build/installer.nsi` 不用动。
-2. 写更新说明：在 `CHANGELOG.md` 顶部新增 `## 0.1.22` 小节，按 `### 新增` / `### 优化` / `### 修复` / `### 打包` 分条写。`npm run release:folder` 会把这一节的正文自动提取成 `release/v0.1.22/更新说明.md`，不用另写一份。
-3. 打包并发布：运行 `npm run release:win`（打包 → 生成 `latest.yml` → 校验 → 归档到 `release/v0.1.22/`），再把该目录里的安装包、`latest.yml`、`更新说明.md` 上传到 GitCode Release（tag 用 `v0.1.22`）并正式发布。然后把同一份安装包和 `latest.yml` 覆盖上传到固定 tag `latest`（删掉旧文件、换成新的），客户端检查更新会优先读这个目录。
+1. 改版本号：只改 `package.json` 的 `version`（推荐 `npm version 0.1.27 --no-git-tag-version`，会同时更新 `package-lock.json`）。这是唯一来源，安装包文件名、程序版本和 `latest.yml` 里的版本号都从这里取，`build/installer.nsi` 不用动。
+2. 写更新说明：在 `CHANGELOG.md` 顶部新增 `## 0.1.27` 小节，按 `### 新增` / `### 优化` / `### 修复` / `### 打包` 分条写。`npm run release:folder` 会把这一节的正文自动提取成 `release/v0.1.27/更新说明.md`，不用另写一份。
+3. 打包并发布：运行 `npm run release:win`（打包 → 生成 `latest.yml` → 校验 → 归档到 `release/v0.1.27/`），再把该目录里的安装包、`latest.yml`、`更新说明.md` 上传到 GitCode Release（tag 用 `v0.1.27`）并正式发布。然后把同一份安装包和 `latest.yml` 覆盖上传到固定 tag `latest`（删掉旧文件、换成新的），客户端检查更新会优先读这个目录。
 
 更细的打包与更新源说明见 [docs/mydoc/06-桌面端打包与发布.md](docs/mydoc/06-桌面端打包与发布.md)。
 

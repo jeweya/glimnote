@@ -81,14 +81,21 @@ export function rebuild(notes: Note[]) {
     tokenize: tokenizeSearch,
     searchOptions: SEARCH_OPTIONS,
   });
-  index.addAll(
-    notes.map((n) => ({
+  // MiniSearch 遇到重复 id 会直接抛错：旧版冲突副本曾带过和原笔记相同的 id，
+  // 一旦抛出就会打断启动与刷新流程，这里按 id 去重兜底，绝不让索引阻塞打开笔记。
+  const seen = new Set<string>();
+  const docs = [];
+  for (const n of notes) {
+    if (seen.has(n.id)) continue;
+    seen.add(n.id);
+    docs.push({
       id: n.id,
       title: n.title,
       body: n.content,
       tags: n.tags.join(' '),
-    })),
-  );
+    });
+  }
+  index.addAll(docs);
 }
 
 export interface ParsedQuery {

@@ -18,10 +18,11 @@ import { GitBridgeError, canProxyGit, gitHttp } from './gitHttp';
 import { invalidateAssetIndex, mergeAssetsIndexJson } from './assetIndex';
 import { mergePrivacyJson } from './privacySync';
 import { mergeKeysJson } from './keySync';
-import { mergeNotebookJson } from './notebookMap';
+import { mergeNotebookJson, setNotebookMapHistoryLoader } from './notebookMap';
 import { mergeNoteOrderJson } from './noteOrder';
 import { log } from './log';
 import { t } from './i18n';
+import { uuid } from './utils';
 
 export type Provider = 'github' | 'gitee' | 'gitcode';
 
@@ -416,10 +417,13 @@ export class GitError extends Error {
   code: string;
   /** 原始报错（英文/错误码），只在「技术细节」里给用户看，主文案保持中文 */
   cause?: string;
-  constructor(code: string, message: string, cause?: string) {
+  /** 结构化补充信息：例如 LARGE_CHANGE 时交给弹窗的改动摘要（ChangeGuardReport） */
+  payload?: unknown;
+  constructor(code: string, message: string, cause?: string, payload?: unknown) {
     super(message);
     this.code = code;
     this.cause = cause;
+    this.payload = payload;
   }
 }
 
@@ -847,6 +851,412 @@ function looksReset(audit: WorktreeAudit) {
   return ratio >= 0.9 || dirs.size >= 3;
 }
 
+/* ------------------------------------------------------------------ *
+ * 提交前风控：异常 / 大量改动先暂停上传，交给界面弹窗让用户确认
+ *
+ * 旧版本曾把损坏的 .glimnote/notebooks.json（一片「未命名-xxxx」猜测记录）
+ * 当成普通改动提交并推送，远端仓库因此被反复覆盖；工作区被清空、批量删除
+ * 笔记也会像正常改动一样直接 push。这里在 commitAll 之前对照 HEAD 审一遍
+ * 「即将提交的改动」，命中规则就抛 LARGE_CHANGE，由界面列出摘要，
+ * 用户明确确认（带上同一份改动指纹）后才放行。
+ * ------------------------------------------------------------------ */
+
+export const NOTEBOOK_MAP_FILE = '.glimnote/notebooks.json';
+
+/** 一改就可能让其他设备「看不懂」的重要配置文件：删除 / 损坏 / 记录腰斩都要先确认 */
+export const GUARD_IMPORTANT_FILES = [
+  NOTEBOOK_MAP_FILE,
+  '.glimnote/note-order.json',
+  '.glimnote/keys.json',
+  '.glimnote/privacy.json',
+  '.glimnote/assets-index.json',
+] as const;
+
+const GUARD_FILE_LABELS: Record<string, string> = {
+  [NOTEBOOK_MAP_FILE]: '笔记本映射表',
+  '.glimnote/note-order.json': '笔记排序记录',
+  '.glimnote/keys.json': '云端同步的密钥',
+  '.glimnote/privacy.json': '隐私锁配置',
+  '.glimnote/assets-index.json': '素材库登记表',
+};
+
+/** 笔记一次删掉这么多篇、且占到原有笔记的一半以上，就要确认 */
+const GUARD_NOTE_DELETE_MIN = 8;
+const GUARD_NOTE_DELETE_RATIO = 0.5;
+/** 一次删掉这么多文件（不分类型）也算「大量」：哪怕仓库很大也停下来问一句 */
+const GUARD_DELETE_ABSOLUTE = 30;
+/** 修改 + 删除的文件数达到这个量、且覆盖了仓库已有文件的一定比例，算「大量修改」 */
+const GUARD_BULK_EDIT_MIN = 40;
+const GUARD_BULK_EDIT_RATIO = 0.4;
+/** 重要 JSON 记录数至少这么多、且一次少了 50% 以上，才算异常腰斩 */
+const GUARD_RECORD_CRASH_MIN = 4;
+
+export type PendingChangeKind = 'added' | 'modified' | 'deleted';
+
+export interface PendingChangeInput {
+  /** 相对仓库根的路径 */
+  path: string;
+  kind: PendingChangeKind;
+  /** 改动前内容（HEAD 里的版本）：只对重要文件提供 */
+  before?: string | null;
+  /** 改动后内容（磁盘上的版本）：只对重要文件提供 */
+  after?: string | null;
+}
+
+export interface ChangeGuardDetail {
+  path: string;
+  /** 一条可直接展示的摘要 */
+  summary: string;
+}
+
+export interface ChangeGuardReport {
+  added: number;
+  modified: number;
+  deleted: number;
+  /** HEAD 里参与同步的已跟踪文件总数（基线） */
+  tracked: number;
+  /** 命中的风控原因（可直接展示的中文短句） */
+  reasons: string[];
+  /** 重点文件的逐项变化 */
+  details: ChangeGuardDetail[];
+  /** 改动集合的指纹：用户确认 / 暂缓时用它绑定「同一批改动」 */
+  fingerprint: string;
+  /** 是否命中风控 */
+  suspicious: boolean;
+}
+
+/** FNV-1a 32 位哈希：给改动集合生成短指纹，不需要加密强度 */
+function shortHash(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+const NOTEBOOK_ID_RE = /^nb-[a-z0-9]{8}$/;
+
+export interface NotebookMapAudit {
+  /** 改动后的映射表能否解析成 { entries: [...] } */
+  ok: boolean;
+  /** 改动后的映射表文件是否不存在（被删除） */
+  missing: boolean;
+  /** 有效记录数：真实 ID 笔记本 + 尚未升级的旧版可读目录 + 已删墓碑，不含「未命名」猜测 */
+  genuineBefore: number;
+  genuineAfter: number;
+  /** 旧版 reconcile 造出来的「未命名-xxxx」猜测记录数 */
+  guessesBefore: number;
+  guessesAfter: number;
+  /** 改动后凭空消失的有效记录（表里没有、也没有留下删除墓碑） */
+  lost: number;
+  lostNames: string[];
+  suspicious: boolean;
+  reasons: string[];
+}
+
+interface NotebookMapRow {
+  id: string;
+  name: string;
+  seg: string;
+  legacy: boolean;
+  deleted: boolean;
+}
+
+function parseNotebookRows(text: string | null | undefined): { ok: boolean; rows: NotebookMapRow[] } {
+  if (text === null || text === undefined) return { ok: true, rows: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, rows: [] };
+  }
+  const raw = (parsed as { entries?: unknown } | null)?.entries;
+  if (!Array.isArray(raw)) return { ok: false, rows: [] };
+  const rows: NotebookMapRow[] = [];
+  for (const item of raw) {
+    const e = item as Record<string, unknown> | null;
+    if (!e || typeof e !== 'object') continue;
+    if (typeof e.id !== 'string' || typeof e.name !== 'string' || typeof e.seg !== 'string') continue;
+    rows.push({ id: e.id, name: e.name, seg: e.seg, legacy: Boolean(e.legacy), deleted: Boolean(e.deletedAt) });
+  }
+  return { ok: true, rows };
+}
+
+/**
+ * 专门审查 .glimnote/notebooks.json 的变化。
+ *
+ * 只有「丢记录 / 多出猜测 / 文件坏了或被删」才算异常；把猜测记录还原成真实记录、
+ * 改名、正常新建或删除笔记本（留墓碑）都不会被拦。
+ */
+export function auditNotebookMapChange(
+  beforeText: string | null | undefined,
+  afterText: string | null | undefined,
+): NotebookMapAudit {
+  const before = parseNotebookRows(beforeText);
+  const after = parseNotebookRows(afterText);
+  const missing = afterText === null || afterText === undefined;
+  /** 旧版本给 nb- 目录造的猜测记录：legacy + 物理目录是 nb- 段 */
+  const isGuess = (row: NotebookMapRow) => row.legacy && NOTEBOOK_ID_RE.test(row.seg);
+  const guessesBefore = before.rows.filter((row) => isGuess(row) && !row.deleted).length;
+  const guessesAfter = after.rows.filter((row) => isGuess(row) && !row.deleted).length;
+  const genuineBefore = before.rows.filter((row) => !isGuess(row)).length;
+  const genuineAfter = after.rows.filter((row) => !isGuess(row)).length;
+  const afterIds = new Set(after.rows.map((row) => row.id));
+  // 正常删除笔记本会写 deletedAt 墓碑（id 还在表里）；整条记录直接不见才是异常
+  const lost = before.ok && after.ok ? before.rows.filter((row) => !isGuess(row) && !afterIds.has(row.id)) : [];
+  const reasons: string[] = [];
+  if (!after.ok) reasons.push('已经不是有效的映射表文件（无法解析），其他设备会读不出来');
+  if (missing && before.ok && before.rows.length > 0) reasons.push('映射表文件被整个删除');
+  if (lost.length) reasons.push(`有 ${lost.length} 个笔记本记录从映射表里消失（没有留删除标记）`);
+  if (after.ok && guessesAfter > guessesBefore) {
+    reasons.push(`新增了 ${guessesAfter - guessesBefore} 条「未命名」猜测记录（旧版本或损坏的映射表才会写出这种记录）`);
+  }
+  return {
+    ok: after.ok,
+    missing,
+    genuineBefore,
+    genuineAfter,
+    guessesBefore,
+    guessesAfter,
+    lost: lost.length,
+    lostNames: lost.map((row) => row.name).slice(0, 6),
+    suspicious: reasons.length > 0,
+    reasons,
+  };
+}
+
+/** 尽量数出一份 JSON 里的「记录条数」：数组看长度，对象看集合字段的条数之和 */
+function jsonRecordCount(value: unknown): number {
+  if (Array.isArray(value)) return value.length;
+  if (value && typeof value === 'object') {
+    let total = 0;
+    let collections = 0;
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        total += v.length;
+        collections += 1;
+      } else if (v && typeof v === 'object') {
+        total += Object.keys(v as Record<string, unknown>).length;
+        collections += 1;
+      }
+    }
+    return collections ? total : Object.keys(value as Record<string, unknown>).length;
+  }
+  return 0;
+}
+
+function summarizeJsonRecords(text: string | null | undefined): { ok: boolean; count: number; textLength: number } {
+  if (text === null || text === undefined) return { ok: true, count: 0, textLength: 0 };
+  const raw = typeof text === 'string' ? text : '';
+  const textLength = raw.trim().length;
+  try {
+    return { ok: true, count: jsonRecordCount(JSON.parse(raw)), textLength };
+  } catch {
+    return { ok: false, count: 0, textLength };
+  }
+}
+
+/**
+ * 纯函数审查：根据「即将提交的改动清单」判断要不要停下来让用户确认。
+ *
+ * 只按文件路径判断，不读仓库：方便单测，也保证和同步流程里读到的内容完全一致。
+ */
+export function auditPendingChanges(input: {
+  changes: PendingChangeInput[];
+  /** HEAD 里参与同步的已跟踪文件总数 */
+  tracked: number;
+  /** HEAD 里 notes/ 下的笔记文件数 */
+  trackedNotes: number;
+}): ChangeGuardReport {
+  const changes = input.changes.filter((c) => c && c.path && !isLocalOnly(c.path));
+  const tracked = Math.max(0, input.tracked || 0);
+  const trackedNotes = Math.max(0, input.trackedNotes || 0);
+  const added = changes.filter((c) => c.kind === 'added').length;
+  const modified = changes.filter((c) => c.kind === 'modified').length;
+  const deleted = changes.filter((c) => c.kind === 'deleted').length;
+  const reasons: string[] = [];
+  const details: ChangeGuardDetail[] = [];
+
+  // 1) 重要配置文件逐项审查：映射表专用规则，其余看「被删 / 损坏 / 记录腰斩」
+  const important = new Set<string>(GUARD_IMPORTANT_FILES as readonly string[]);
+  for (const change of changes) {
+    if (!important.has(change.path)) continue;
+    const label = GUARD_FILE_LABELS[change.path] || change.path;
+    if (change.path === NOTEBOOK_MAP_FILE) {
+      const audit = auditNotebookMapChange(change.before, change.after);
+      if (!audit.suspicious) continue;
+      for (const r of audit.reasons) reasons.push(`「${label}」${r}`);
+      const parts: string[] = [];
+      if (audit.missing) parts.push('文件被整个删除');
+      else if (!audit.ok) parts.push('内容无法解析');
+      else {
+        parts.push(`有效记录 ${audit.genuineBefore} → ${audit.genuineAfter} 条`);
+        parts.push(`「未命名」猜测 ${audit.guessesBefore} → ${audit.guessesAfter} 条`);
+      }
+      if (audit.lostNames.length) {
+        parts.push(`消失的记录：${audit.lostNames.join('、')}${audit.lost > audit.lostNames.length ? ' 等' : ''}`);
+      }
+      details.push({ path: change.path, summary: `${label}：${parts.join('；')}` });
+      continue;
+    }
+    const fileReasons: string[] = [];
+    let summary = '';
+    if (change.kind === 'deleted' || change.after === null || change.after === undefined) {
+      const had = summarizeJsonRecords(change.before);
+      if (had.textLength > 2) {
+        fileReasons.push('被整个删除');
+        summary = had.ok ? `记录 ${had.count} → 0 条` : '原文件被删除';
+      }
+    } else {
+      const before = summarizeJsonRecords(change.before);
+      const after = summarizeJsonRecords(change.after);
+      if (!after.ok) {
+        fileReasons.push('内容损坏（不是有效的 JSON）');
+        summary = '内容无法解析';
+      } else if (before.ok && before.count >= GUARD_RECORD_CRASH_MIN && after.count * 2 <= before.count) {
+        fileReasons.push(`记录数从 ${before.count} 条降到 ${after.count} 条（少了一半以上）`);
+        summary = `记录 ${before.count} → ${after.count} 条`;
+      }
+    }
+    if (!fileReasons.length) continue;
+    for (const r of fileReasons) reasons.push(`「${label}」${r}`);
+    details.push({ path: change.path, summary: `${label}：${summary}` });
+  }
+
+  // 2) 大量删除：单看笔记占比（仓库里有很多图片附件时也不会被稀释）和绝对数量
+  const notesDeleted = changes.filter(
+    (c) => c.kind === 'deleted' && c.path.startsWith('notes/') && c.path.endsWith('.md'),
+  ).length;
+  const notesFlagged =
+    notesDeleted >= GUARD_NOTE_DELETE_MIN &&
+    (notesDeleted >= GUARD_DELETE_ABSOLUTE || notesDeleted >= trackedNotes * GUARD_NOTE_DELETE_RATIO);
+  if (notesFlagged) {
+    reasons.push(
+      trackedNotes > 0
+        ? `会删除 ${notesDeleted} 篇笔记（仓库里原有 ${trackedNotes} 篇）`
+        : `会删除 ${notesDeleted} 篇笔记`,
+    );
+  }
+  const deletedFlagged =
+    deleted >= GUARD_NOTE_DELETE_MIN &&
+    (deleted >= GUARD_DELETE_ABSOLUTE || deleted >= tracked * GUARD_NOTE_DELETE_RATIO);
+  if (deletedFlagged && (deleted > notesDeleted || !notesFlagged)) {
+    reasons.push(
+      tracked > 0
+        ? `这次提交会删除 ${deleted} 个文件（占仓库已有文件的 ${Math.min(100, Math.round((deleted / tracked) * 100))}%）`
+        : `这次提交会删除 ${deleted} 个文件`,
+    );
+  }
+
+  // 3) 大量修改：修改 + 删除的文件数同时达到数量和占比门槛
+  const edited = modified + deleted;
+  if (edited >= GUARD_BULK_EDIT_MIN && edited >= tracked * GUARD_BULK_EDIT_RATIO) {
+    reasons.push(
+      `这次提交修改或删除了 ${edited} 个文件${tracked > 0 ? `（占仓库已有文件的 ${Math.min(100, Math.round((edited / tracked) * 100))}%）` : ''}`,
+    );
+  }
+
+  const fingerprint = shortHash(
+    `${changes
+      .map((c) => {
+        // 重要文件把改动前后内容一起算进指纹：内容变了，之前的确认就作废
+        const content =
+          c.before !== undefined || c.after !== undefined
+            ? `:${shortHash(`${c.before ?? ''} ${c.after ?? ''}`)}`
+            : '';
+        return `${c.kind}:${c.path}${content}`;
+      })
+      .sort()
+      .join('\n')}|${tracked}|${trackedNotes}`,
+  );
+
+  return {
+    added,
+    modified,
+    deleted,
+    tracked,
+    reasons,
+    details,
+    fingerprint,
+    suspicious: reasons.length > 0,
+  };
+}
+
+/** 从 HEAD 里读一个文本文件；不存在或读不到返回 null */
+async function readHeadText(oid: string, filepath: string): Promise<string | null> {
+  try {
+    const { blob } = await git.readBlob({ fs, dir: ROOT, oid, filepath });
+    return new TextDecoder().decode(blob);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 对照 HEAD 审一遍当前工作区里「马上要被提交」的改动。
+ * 只对 5 个重要文件读改动前后的文本，其余文件只看增 / 改 / 删。
+ */
+async function auditPendingChangesAgainstHead(headOid: string): Promise<ChangeGuardReport> {
+  const matrix = await git.statusMatrix({ fs: gitFs, dir: ROOT });
+  const rows = matrix.filter(([filepath]) => !isLocalOnly(filepath));
+  const tracked = rows.filter(([, head]) => head === 1).length;
+  const trackedNotes = rows.filter(
+    ([filepath, head]) => head === 1 && filepath.startsWith('notes/') && filepath.endsWith('.md'),
+  ).length;
+  const important = new Set<string>(GUARD_IMPORTANT_FILES as readonly string[]);
+  const changes: PendingChangeInput[] = [];
+  for (const [filepath, head, work] of rows) {
+    // statusMatrix: head 0=HEAD 里没有 1=有；work 0=磁盘上没有 1=和 HEAD 相同 2=不同
+    let kind: PendingChangeKind | null = null;
+    if (head === 1 && work === 0) kind = 'deleted';
+    else if (head === 0 && work !== 0) kind = 'added';
+    else if (head === 1 && work === 2) kind = 'modified';
+    if (!kind) continue;
+    const change: PendingChangeInput = { path: filepath, kind };
+    if (important.has(filepath)) {
+      change.before = kind === 'added' ? null : await readHeadText(headOid, filepath);
+      change.after = kind === 'deleted' ? null : await readText(`${ROOT}/${filepath}`).catch(() => null);
+    }
+    changes.push(change);
+  }
+  return auditPendingChanges({ changes, tracked, trackedNotes });
+}
+
+/**
+ * 提交 / 推送前的风控闸门：
+ * - 没命中规则：直接放行；
+ * - 命中且用户还没确认（或确认的指纹和当前改动对不上）：抛 LARGE_CHANGE，什么都不提交；
+ * - 命中且指纹一致：用户明确确认过同一批改动，记一条日志后放行。
+ */
+async function guardPendingCommit(localOid: string | null, allowFingerprint?: string) {
+  if (!localOid) return;
+  let report: ChangeGuardReport;
+  try {
+    report = await auditPendingChangesAgainstHead(localOid);
+  } catch (e) {
+    // 审查本身出错不能把正常同步卡死：记一条日志，按原流程继续
+    log('sync', 'warn', `提交前改动审查失败，按原流程继续 · ${String((e as Error)?.message || e)}`);
+    return;
+  }
+  if (!report.suspicious) return;
+  if (allowFingerprint && allowFingerprint === report.fingerprint) {
+    log('sync', 'warn', `用户已确认异常改动，继续提交 · ${report.reasons.join('；')}`);
+    return;
+  }
+  log(
+    'sync',
+    'warn',
+    `提交前发现异常改动，已暂停上传等待确认 · ${report.reasons.join('；')} · 改动 ${report.added + report.modified + report.deleted} 个文件`,
+  );
+  throw new GitError(
+    'LARGE_CHANGE',
+    '检测到异常或大量改动，已暂停上传。请确认这次改动确实要推送到云端仓库。',
+    undefined,
+    report,
+  );
+}
+
 /**
  * 把缺失的已跟踪文件按 HEAD 里的内容写回磁盘。
  *
@@ -992,6 +1402,62 @@ function mergeDriverFactory(keepOurs = false) {
 }
 
 /**
+ * 从 Git 历史里找回被覆盖 / 丢失的笔记本映射表。
+ *
+ * 新电脑第一次同步、或旧版本把 .glimnote/notebooks.json 覆盖成一片「未命名-xxxx」时，
+ * 磁盘上只有 nb-xxxxxxxx 目录、映射表里却没有对应的真实记录。映射表本身跟着 Git 提交，
+ * 旧提交里还留着「目录名 → 笔记本名」的真实记录，这里从新到旧翻一遍：
+ * - 只看 id 与目录段一致、非 legacy 的记录（旧版 reconcile 造的猜测记录直接跳过）；
+ * - 同一个 id 以最新一次出现为准：最新的是删除墓碑就不再看更早的版本，避免复活已删笔记本。
+ * 读不到仓库或历史（还没初始化 / 没有提交）时返回 null，由调用方下次再试。
+ */
+async function loadNotebookMapFromHistory(): Promise<unknown[] | null> {
+  try {
+    const commits = await git.log({
+      fs,
+      dir: ROOT,
+      ref: 'HEAD',
+      filepath: '.glimnote/notebooks.json',
+      depth: 80,
+    });
+    const seen = new Set<string>();
+    const out: unknown[] = [];
+    for (const c of commits) {
+      let parsed: { entries?: unknown } | null = null;
+      try {
+        const { blob } = await git.readBlob({
+          fs,
+          dir: ROOT,
+          oid: c.oid,
+          filepath: '.glimnote/notebooks.json',
+        });
+        parsed = JSON.parse(new TextDecoder().decode(blob));
+      } catch {
+        continue;
+      }
+      const rows = Array.isArray(parsed?.entries) ? parsed.entries : [];
+      for (const row of rows) {
+        const e = row as Record<string, unknown> | null;
+        if (!e || typeof e !== 'object') continue;
+        const id = typeof e.id === 'string' ? e.id : '';
+        const seg = typeof e.seg === 'string' ? e.seg : '';
+        if (!/^nb-[a-z0-9]{8}$/.test(id) || seg !== id) continue;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (!e.legacy && !e.deletedAt && typeof e.name === 'string' && typeof e.updatedAt === 'string') {
+          out.push(e);
+        }
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+setNotebookMapHistoryLoader(loadNotebookMapFromHistory);
+
+/**
  * 预演一次合并，拿到所有冲突文件的完整路径。
  *
  * mergeDriver 只给 basename，写「冲突副本」却必须知道它原来在哪个目录；
@@ -1054,7 +1520,10 @@ function conflictCopyPath(path: string, seen: Set<string>) {
 
 function markTitle(text: string) {
   return text.replace(/^---\n([\s\S]*?)\n---/, (_block, yaml: string) => {
-    const next = yaml.replace(/^title:(.*)$/m, (line) => `${line}（冲突副本）`);
+    let next = yaml.replace(/^title:(.*)$/m, (line) => `${line}（冲突副本）`);
+    // 冲突副本是一篇独立笔记：必须换一个新 id，不能沿用原笔记的，
+    // 否则同一批笔记里 id 重复，启动建搜索索引时会直接抛错
+    next = /^id:.*$/m.test(next) ? next.replace(/^id:.*$/m, `id: ${uuid()}`) : next;
     return `---\n${next}\n---`;
   });
 }
@@ -1376,7 +1845,14 @@ export async function sync(
   token: string,
   login: string,
   message: string,
-  opts: { force?: boolean } = {},
+  opts: {
+    force?: boolean;
+    /**
+     * 用户在弹窗里确认过的异常改动指纹（ChangeGuardReport.fingerprint）。
+     * 只有和当前改动算出来的指纹完全一致才放行；内容又变了就重新弹窗。
+     */
+    allowLargeChange?: string;
+  } = {},
 ): Promise<SyncResult> {
   await ensureRepo(cfg);
   const onAuth = () => auth(cfg, token, login);
@@ -1413,7 +1889,9 @@ export async function sync(
     let merged = false;
 
     if (diverged) {
-      // 远端有更新时必须先提交本地改动，否则 merge 没有干净的起点
+      // 远端有更新时必须先提交本地改动，否则 merge 没有干净的起点。
+      // 提交前先过一遍风控：异常 / 大量改动停下来等用户确认，绝不直接合并推送
+      await guardPendingCommit(localOid, opts.allowLargeChange);
       const preCommit = await commitAll(message);
       const conflictedPaths = await detectConflicts(cfg.branch, `origin/${cfg.branch}`);
 
@@ -1474,7 +1952,11 @@ export async function sync(
         log('sync', 'info', `提交已节流：距上次提交不足 ${loadCommitInterval()} 分钟，改动留在本地`);
         return { pulled: 0, pushed: false, commit: null, conflicts: [], deferred: true };
       }
-      if (dirty) commit = await commitAll(message);
+      if (dirty) {
+        // 真正要提交时才审查：被节流 / 没改动时不打扰用户
+        await guardPendingCommit(localOid, opts.allowLargeChange);
+        commit = await commitAll(message);
+      }
     }
 
     // 既没有新提交，也没有远端变化：不必再发一次 push 请求

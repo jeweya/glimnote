@@ -75,6 +75,102 @@ const physicalOfEntry = (entry, list) =>
 
 const live = (list) => list.filter((e) => !e.deletedAt);
 
+/**
+ * 同一条记录出现两个版本时谁说了算：真实（非 legacy）记录压过猜测记录，
+ * 同类以 updatedAt 较新的为准，时间相同用内容做稳定兜底（与桌面端 preferEntry 一致）。
+ */
+const prefer = (a, b) => {
+  if (Boolean(a.legacy) !== Boolean(b.legacy)) return a.legacy ? b : a;
+  const ta = a.updatedAt || '';
+  const tb = b.updatedAt || '';
+  if (ta !== tb) return ta > tb ? a : b;
+  return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
+};
+
+/** 按 oldId → newId 把记录与 parentId 一起改道 */
+function applyRemap(list, remap) {
+  if (!remap.size) return;
+  const resolve = (id) => {
+    let cur = id;
+    const seen = new Set([cur]);
+    for (let i = 0; i < 8; i += 1) {
+      const next = remap.get(cur);
+      if (!next || next === cur || seen.has(next)) break;
+      cur = next;
+      seen.add(cur);
+    }
+    return cur;
+  };
+  for (const e of list) {
+    e.id = resolve(e.id);
+    if (e.parentId) e.parentId = resolve(e.parentId);
+  }
+}
+
+/**
+ * 与桌面端 normalizeEntries 保持同一套规则：旧版 reconcile 给 nb- 目录造的猜测记录
+ * （随机 id + seg 是真实目录名）把 id 改回目录名；同 id、同物理路径只留权威记录，
+ * 被丢弃记录的子记录改挂到留下的那条。幂等，重复执行结果不变。
+ */
+function normalizeEntries(input) {
+  let list = input.map(clone);
+  for (let round = 0; round < 8; round += 1) {
+    const before = list
+      .map((e) => JSON.stringify(clone(e)))
+      .sort()
+      .join('\n');
+
+    const dirRemap = new Map();
+    for (const e of list) {
+      if (e.legacy && ID_RE.test(e.seg) && e.id !== e.seg && !dirRemap.has(e.id)) {
+        dirRemap.set(e.id, e.seg);
+      }
+    }
+    if (dirRemap.size) applyRemap(list, dirRemap);
+
+    const byId = new Map();
+    for (const e of list) {
+      const prev = byId.get(e.id);
+      byId.set(e.id, prev ? prefer(e, prev) : e);
+    }
+    list = [...byId.values()];
+
+    const byPath = new Map();
+    const pathRemap = new Map();
+    const losers = new Set();
+    for (const e of list) {
+      if (e.deletedAt) continue;
+      const key = physicalOfEntry(e, list);
+      const prev = byPath.get(key);
+      if (!prev) {
+        byPath.set(key, e);
+        continue;
+      }
+      const win = prefer(e, prev);
+      const lose = win === e ? prev : e;
+      byPath.set(key, win);
+      losers.add(lose);
+      if (lose.id !== win.id) pathRemap.set(lose.id, win.id);
+    }
+    if (losers.size) {
+      list = list.filter((e) => !losers.has(e));
+      if (pathRemap.size) applyRemap(list, pathRemap);
+    }
+
+    const ids = new Set(list.map((e) => e.id));
+    for (const e of list) {
+      if (e.parentId && (e.parentId === e.id || !ids.has(e.parentId))) e.parentId = null;
+    }
+
+    const after = list
+      .map((e) => JSON.stringify(clone(e)))
+      .sort()
+      .join('\n');
+    if (after === before) break;
+  }
+  return list.sort((a, b) => a.id.localeCompare(b.id));
+}
+
 export function createNotebookMap(root) {
   const notesAbs = path.join(root, NOTES_DIR);
   const mapAbs = path.join(root, '.glimnote', 'notebooks.json');
@@ -101,11 +197,14 @@ export function createNotebookMap(root) {
   }
 
   async function saveMap(list) {
+    // 只在内存里的临时记录（_provisional）绝不落盘：写进映射表并同步后，
+    // 别的设备上会多出一批「未命名-xxxx」的重复笔记本
+    const kept = list.filter((e) => !e._provisional);
     const data = JSON.stringify(
       {
         schemaVersion: 1,
         updatedAt: nowIso(),
-        entries: [...list].sort((a, b) => a.id.localeCompare(b.id)),
+        entries: [...kept].sort((a, b) => a.id.localeCompare(b.id)),
       },
       null,
       2,
@@ -145,45 +244,59 @@ export function createNotebookMap(root) {
   }
 
   function reconcile(list, diskDirs) {
-    const out = list.map(clone);
-    let changed = out.length !== list.length;
+    const fingerprint = (items) =>
+      items
+        .filter((e) => !e._provisional)
+        .map((e) => JSON.stringify(clone(e)))
+        .sort()
+        .join('\n');
+    const before = fingerprint(list);
     const diskSet = new Set(diskDirs);
-    const kept = out.filter((e) => {
+    let out = normalizeEntries(list);
+    const surviving = out.filter((e) => {
       if (e.deletedAt || !e.legacy) return true;
       return diskSet.has(physicalOfEntry(e, out));
     });
-    if (kept.length !== out.length) changed = true;
+    if (surviving.length !== out.length) out = normalizeEntries(surviving);
 
-    // 映射表比目录晚到时会先登记一条 legacy「未命名」；真名到达后同一物理
-    // 路径只保留 ID 记录，避免同一个目录在侧栏出现两次。
-    const liveIdPhysical = new Set(
-      kept.filter((e) => !e.legacy && !e.deletedAt).map((e) => physicalOfEntry(e, kept)),
-    );
-    const deduped = kept.filter(
-      (e) => e.deletedAt || !e.legacy || !liveIdPhysical.has(physicalOfEntry(e, kept)),
-    );
-    if (deduped.length !== kept.length) changed = true;
-
-    const hasPhysical = (dir) => live(deduped).some((e) => physicalOfEntry(e, deduped) === dir);
+    const hasPhysical = (dir) => live(out).some((e) => physicalOfEntry(e, out) === dir);
+    // 已经留下删除墓碑的物理路径不再重新登记，残留空目录不让已删笔记本以「未命名」复活
+    const tombPhysical = new Set(out.filter((e) => e.deletedAt).map((e) => physicalOfEntry(e, out)));
     const sorted = [...diskDirs].sort(
       (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
     );
     for (const dir of sorted) {
-      if (hasPhysical(dir)) continue;
+      if (hasPhysical(dir) || tombPhysical.has(dir)) continue;
       const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
-      const parent = parentDir ? live(deduped).find((e) => physicalOfEntry(e, deduped) === parentDir) : null;
+      const parent = parentDir ? live(out).find((e) => physicalOfEntry(e, out) === parentDir) : null;
       const rawName = dir.split('/').pop() || dir;
-      deduped.push({
-        id: newId(deduped),
-        name: ID_RE.test(rawName) ? `未命名-${rawName.slice(-4)}` : rawName,
+      if (ID_RE.test(rawName)) {
+        // 只有 nb- 目录、还没有映射记录：只放内存里当临时记录，等真实记录到达自动恢复真名。
+        // 不标记 changed、不落盘 —— 与桌面端保持一致，猜测绝不写进 notebooks.json。
+        const taken = new Set(out.flatMap((e) => [e.id, e.seg]));
+        const id = taken.has(rawName) ? newId(out) : rawName;
+        out.push({
+          id,
+          name: `未命名-${rawName.slice(-4)}`,
+          parentId: parent ? parent.id : null,
+          seg: rawName,
+          legacy: true,
+          updatedAt: nowIso(),
+          _provisional: true,
+        });
+        continue;
+      }
+      // 可读目录名（旧版本 / 手动拷进来的笔记）仍按 legacy 登记并落盘
+      out.push({
+        id: newId(out),
+        name: rawName,
         parentId: parent ? parent.id : null,
         seg: rawName,
         legacy: true,
         updatedAt: nowIso(),
       });
-      changed = true;
     }
-    return { list: deduped, changed };
+    return { list: out, changed: fingerprint(out) !== before };
   }
 
   async function load() {
@@ -209,6 +322,7 @@ export function createNotebookMap(root) {
     let prefix = '';
     let leaf = null;
     let changed = false;
+    const hits = [];
     for (const name of segs) {
       prefix = prefix ? `${prefix}/${name}` : name;
       let hit = findDisplay(list, prefix);
@@ -218,9 +332,12 @@ export function createNotebookMap(root) {
         list.push(hit);
         changed = true;
       }
+      hits.push(hit);
       parentId = hit.id;
       leaf = hit;
     }
+    // 新建的笔记挂在临时记录下面时，整条父链要一起落盘，否则 parentId 在别的设备上找不到父记录
+    if (changed) for (const h of hits) delete h._provisional;
     return { entry: leaf, changed };
   }
 

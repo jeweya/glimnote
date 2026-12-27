@@ -3,6 +3,7 @@ import { buildFile, excerptOf, parseNote, type Note } from './markdown';
 import { parseTask, type Task } from './tasks';
 import { parseIdea, type Idea } from './ideas';
 import { ensureNotebookMap, listNotebookPaths, notebookOfNotePath } from './notebookMap';
+import { uuid } from './utils';
 
 export const ROOT = '/repo';
 export const NOTES = `${ROOT}/notes`;
@@ -315,20 +316,30 @@ export async function scanNotes(): Promise<Note[]> {
   // 先把映射表读齐并补登记磁盘上的新目录，否则 ID 目录会原样冒到侧栏上
   await ensureNotebookMap().catch(() => {});
   const files = await walk(NOTES);
-  const notes: Note[] = [];
-  for (const f of files) {
+  // 旧版同步生成的「冲突副本」带着和原笔记相同的 frontmatter id。同一批笔记里
+  // id 必须唯一（搜索索引、选中、保存都按 id 走），否则建索引直接抛错、应用卡在启动页。
+  // 先扫正式文件再扫冲突副本，让原笔记保住原 id，冲突副本在内存里换一个新 id，
+  // 用户编辑保存时会随手写回文件。
+  const ordered = [...files].sort(
+    (a, b) => Number(a.includes('冲突副本')) - Number(b.includes('冲突副本')),
+  );
+  const seen = new Set<string>();
+  const parsed = new Map<string, Note>();
+  for (const f of ordered) {
     try {
       const raw = await readText(f);
       const note = parseNote(f.replace(`${ROOT}/`, ''), raw);
+      if (seen.has(note.id)) note.id = uuid();
+      seen.add(note.id);
       // note.path 仍然是物理路径（读写删都靠它）；只把 notebook 换成显示路径
       const display = notebookOfNotePath(note.path);
       if (display !== null) note.notebook = display;
-      notes.push(note);
+      parsed.set(f, note);
     } catch (e) {
       console.warn('skip note', f, e);
     }
   }
-  return notes;
+  return files.map((f) => parsed.get(f)).filter((n): n is Note => Boolean(n));
 }
 
 export async function scanTrash(): Promise<Note[]> {

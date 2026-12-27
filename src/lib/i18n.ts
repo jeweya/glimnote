@@ -1485,6 +1485,15 @@ const EN: Record<string, string> = {
   '重置只清空同步连接、密码与偏好，不会删除笔记；重置后重新连接 Git 仓库即可。':
     'Reset only clears sync connections, password, and preferences; notes are kept. Reconnect the Git repository afterward.',
   重置应用: 'Reset app',
+  打开笔记本时遇到了问题: 'Ran into a problem opening your notebooks',
+  '打开笔记本用时比平时久很多，界面可能卡住了。可以先重新加载界面；如果还是打不开，再重置本机配置。':
+    'Opening your notebooks is taking much longer than usual, and the interface may be stuck. Try reloading the interface first; if it still will not open, reset the local app settings.',
+  '打开笔记本时出错了。笔记都保存在本地的 Markdown 文件里，没有丢失。可以先重新加载界面；如果还是打不开，再重置本机配置。':
+    'Something went wrong while opening your notebooks. Your notes are saved as local Markdown files and are not lost. Try reloading the interface first; if it still will not open, reset the local app settings.',
+  重新加载界面: 'Reload interface',
+  '启动超时：等待超过 10 秒仍未完成': 'Startup timed out: still not finished after 10 seconds',
+  '重置失败，可以打开日志目录查看原因，或先重新加载再试。':
+    'Reset failed. Open the log folder for details, or reload and try again.',
 
   // 通知设置
   通知设置已保存: 'Notification settings saved',
@@ -2984,6 +2993,20 @@ const EN: Record<string, string> = {
   拖动笔记调整顺序: 'Drag notes to reorder',
   移到最前: 'Move to top',
   移到最后: 'Move to bottom',
+
+  // 提交前风控弹窗（异常 / 大量改动确认）
+  '这次改动看起来不太寻常，先确认再上传': 'This change looks unusual — please confirm before uploading',
+  '同步前检查发现，本次要提交的内容可能会覆盖云端仓库里正常的笔记或配置。为了避免线上数据再次被覆盖，已暂停上传，请先核对下面的摘要。':
+    'The pre-upload check found that this commit may overwrite normal notes or settings in the cloud repository. Uploading has been paused so online data is not overwritten again — please review the summary below first.',
+  '共 {n} 个文件改动': '{n} file(s) changed in total',
+  '修改 {n}': 'Modified {n}',
+  '删除 {n}': 'Deleted {n}',
+  '新增 {n}': 'Added {n}',
+  '「暂不上传」会保留本地改动并暂停自动同步，等你改完后再手动同步；「仍然提交并上传」会把上面的改动直接推送到云端，其他设备随后也会同步到这些变化。':
+    '"Don\'t upload now" keeps the changes locally and pauses auto-sync until you manually sync again; "Commit and upload anyway" pushes the changes above to the cloud, and other devices will sync them afterwards.',
+  '正在提交并上传…': 'Committing and uploading…',
+  '仍然提交并上传': 'Commit and upload anyway',
+  '暂不上传（推荐）': "Don't upload now (recommended)",
 };
 
 function format(text: string, vars?: Record<string, string | number>) {

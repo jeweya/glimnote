@@ -59,10 +59,12 @@ export function CloudPushAutoSync() {
       timer = window.setTimeout(async () => {
         if (stopped) return;
         // 睡过头、已经过了推送时间：今天再同步也赶不上这次流水线，直接排下一天
-        if (Date.now() <= pushAt && !useApp.getState().locked) {
+        const state = useApp.getState();
+        // 有异常改动正在等确认 / 已被暂缓上传时不抢先同步：不能替用户绕过提交前风控
+        if (Date.now() <= pushAt && !state.locked && !state.changeGuard && !state.guardHold) {
           try {
             log('sync', 'info', '云端推送前自动同步');
-            await useApp.getState().syncNow(true);
+            await state.syncNow(true);
           } catch (e) {
             log('sync', 'warn', `云端推送前自动同步失败：${(e as Error).message || '未知原因'}`);
           }
