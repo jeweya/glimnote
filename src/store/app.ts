@@ -53,7 +53,9 @@ import {
   sync,
   type ChangeGuardReport,
   type GitConfig,
+  type SyncNotice,
 } from '../lib/git';
+import { t } from '../lib/i18n';
 import {
   disableLegacyCloudPush,
   readCloudPushConfig,
@@ -446,6 +448,33 @@ function clearToastTimer(id: number) {
   const timer = toastTimers.get(id);
   if (timer?.handle) window.clearTimeout(timer.handle);
   toastTimers.delete(id);
+}
+
+/**
+ * 同步时自动处理的「删除 vs 修改」冲突：逐条提示备份去了哪里，并留一个直达回收站的入口。
+ * 走警告层（顶部横幅），不跟普通保存提示挤在右下角。
+ */
+function announceSyncNotices(notices: SyncNotice[]) {
+  for (const n of notices) {
+    const where =
+      n.backupKind === 'note'
+        ? t('回收站')
+        : n.backupKind === 'task'
+          ? t('待办回收站')
+          : t('本机备份目录（{path}）', { path: `…/${n.backup.split('/').slice(-2).join('/')}` });
+    const title = `「${n.title}」`;
+    const text =
+      n.kind === 'remote-deleted'
+        ? t('另一台设备已删除{title}，本机对它的修改已存入{where}，需要时可以去恢复', { title, where })
+        : t('另一台设备修改过{title}，但这篇已在本机删除；对方的修改已存入{where}', { title, where });
+    const action =
+      n.backupKind === 'note'
+        ? { label: t('打开回收站'), run: () => useApp.getState().openTrash() }
+        : n.backupKind === 'task'
+          ? { label: t('打开待办回收站'), run: () => void useApp.getState().openTaskTrash(true) }
+          : undefined;
+    useApp.getState().toast(text, 'warn', action);
+  }
 }
 
 export const useApp = create<AppState>((set, get) => ({
@@ -2073,8 +2102,19 @@ export const useApp = create<AppState>((set, get) => ({
       log(
         'sync',
         'info',
-        `同步完成 · 拉取=${res.pulled ? '是' : '否'} · 推送=${res.pushed ? '是' : '否'} · 冲突副本=${res.conflicts.length}`,
+        `同步完成 · 拉取=${res.pulled ? '是' : '否'} · 推送=${res.pushed ? '是' : '否'} · 冲突副本=${res.conflicts.length}${
+          res.notices?.length ? ` · 删除冲突自动处理=${res.notices.length}` : ''
+        }`,
       );
+
+      // 删除 vs 修改 的冲突（另一台设备删了 / 本机删了）：已自动按「删除优先，保留备份」处理完，
+      // 逐条告诉用户备份去了哪里，带一个直达回收站的入口
+      const notices = res.notices || [];
+      if (notices.length) {
+        log('sync', 'warn', `自动处理删除冲突 ${notices.length} 个 · ${notices.map((n) => `${n.path} → ${n.backup}`).join('；')}`);
+        announceSyncNotices(notices);
+      }
+      const noticeNote = notices.length ? ` · 已自动处理 ${notices.length} 处删除冲突` : '';
 
       if (res.conflicts.length) {
         const copies = get().notes.filter((n) => res.conflicts.includes(n.path));
@@ -2082,13 +2122,13 @@ export const useApp = create<AppState>((set, get) => ({
         set({
           syncState: 'synced',
           syncAt: new Date().toISOString(),
-          syncMessage: `已保留 ${res.conflicts.length} 份冲突副本`,
+          syncMessage: `已保留 ${res.conflicts.length} 份冲突副本${noticeNote}`,
           syncBlockedByWorkflow: false,
           changeGuard: null,
           guardHold: null,
         });
         get().toast(
-          `另一台设备改过${label}，已保留冲突副本，两边内容都在`,
+          `另一台设备改过${label}，已保留冲突副本，两边内容都在（同一篇笔记建议只在一台电脑上编辑）`,
           'warn',
           copies[0]
             ? {
@@ -2107,7 +2147,7 @@ export const useApp = create<AppState>((set, get) => ({
       set({
         syncState: 'synced',
         syncAt: new Date().toISOString(),
-        syncMessage: res.pushed ? '已推送' : '已是最新',
+        syncMessage: `${res.pushed ? '已推送' : '已是最新'}${noticeNote}`,
         needsReclone: false,
         syncBlockedByWorkflow: false,
         changeGuard: null,
@@ -2136,7 +2176,16 @@ export const useApp = create<AppState>((set, get) => ({
         return;
       }
       if (err.code === 'CONFLICT') {
+        // 自动处理（删除优先 + 冲突副本）之后还合并不了的少数情况：不再只留一句「请稍后手动处理」，
+        // 顶部给一条带入口的提示，点「去处理」直接落到同步设置里的处理方法
         set({ syncState: 'conflict', syncMessage: err.message });
+        get().toast(
+          '另一台设备也改过同一处内容，自动合并没能完成',
+          'error',
+          { label: '去处理', run: () => get().setSettings(true, 'sync') },
+          undefined,
+          15000,
+        );
         return;
       }
       if (err.code === 'AUTH_INVALID' || err.code === 'AUTH_FORBIDDEN') {

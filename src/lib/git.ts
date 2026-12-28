@@ -2,11 +2,16 @@ import git from 'isomorphic-git';
 import {
   fs,
   ROOT,
+  TRASH,
+  TRASH_TASKS,
+  META_DIR,
   backupUserFiles,
   ensureDir,
   ensureStarterContent,
+  exists,
   localContentState,
   pathSize,
+  readBinary,
   readText,
   removePath,
   removeUserFiles,
@@ -18,11 +23,17 @@ import { GitBridgeError, canProxyGit, gitHttp } from './gitHttp';
 import { invalidateAssetIndex, mergeAssetsIndexJson } from './assetIndex';
 import { mergePrivacyJson } from './privacySync';
 import { mergeKeysJson } from './keySync';
-import { mergeNotebookJson, setNotebookMapHistoryLoader } from './notebookMap';
+import {
+  ensureNotebookMap,
+  mergeNotebookJson,
+  notebookOfNotePath,
+  setNotebookMapHistoryLoader,
+  tombstoneLostLegacyRecords,
+} from './notebookMap';
 import { mergeNoteOrderJson } from './noteOrder';
 import { log } from './log';
 import { t } from './i18n';
-import { uuid } from './utils';
+import { dateKey, uuid } from './utils';
 
 export type Provider = 'github' | 'gitee' | 'gitcode';
 
@@ -1229,8 +1240,31 @@ async function auditPendingChangesAgainstHead(headOid: string): Promise<ChangeGu
  * - 命中且用户还没确认（或确认的指纹和当前改动对不上）：抛 LARGE_CHANGE，什么都不提交；
  * - 命中且指纹一致：用户明确确认过同一批改动，记一条日志后放行。
  */
+/**
+ * 升级自旧版本时的一次性自愈：旧版本的 reconcile 会把「物理目录已不存在」的旧式
+ * （legacy，可读目录名）笔记本记录直接从映射表里抹掉、不留墓碑，本机工作区可能就
+ * 停在「相对 HEAD 凭空少了记录」的状态，提交前风控会一直把它当成异常改动拦下来。
+ * 提交前先对照 HEAD 里的映射表把这类记录补成删除墓碑，让风控按正常删除理解；
+ * 只处理 legacy 记录（真实 ID 记录消失、目录还在的都不碰，仍交给风控）。
+ */
+async function upgradeLostLegacyNotebooks(localOid: string) {
+  try {
+    const before = await readHeadText(localOid, NOTEBOOK_MAP_FILE);
+    if (!before) return;
+    const after = await readText(`${ROOT}/${NOTEBOOK_MAP_FILE}`).catch(() => null);
+    if (after === null || after === before) return;
+    const added = await tombstoneLostLegacyRecords(before);
+    if (added > 0) {
+      log('sync', 'warn', `本地映射表里已缺少 ${added} 条旧式笔记本记录（目录不在本机），已补成删除墓碑后继续`);
+    }
+  } catch {
+    /* 自愈失败不影响正常风控 */
+  }
+}
+
 async function guardPendingCommit(localOid: string | null, allowFingerprint?: string) {
   if (!localOid) return;
+  await upgradeLostLegacyNotebooks(localOid);
   let report: ChangeGuardReport;
   try {
     report = await auditPendingChangesAgainstHead(localOid);
@@ -1458,12 +1492,43 @@ async function loadNotebookMapFromHistory(): Promise<unknown[] | null> {
 setNotebookMapHistoryLoader(loadNotebookMapFromHistory);
 
 /**
- * 预演一次合并，拿到所有冲突文件的完整路径。
+ * 合并冲突分类（isomorphic-git 的 MergeConflictError.data 原样拆出来）：
+ * - bothModified：两边都改过同一个文件；
+ * - deleteByUs：本机删了、另一台设备改了；
+ * - deleteByTheirs：另一台设备删了、本机改了。
+ */
+interface ConflictReport {
+  filepaths: Set<string>;
+  bothModified: string[];
+  deleteByUs: string[];
+  deleteByTheirs: string[];
+}
+
+function emptyConflicts(): ConflictReport {
+  return { filepaths: new Set(), bothModified: [], deleteByUs: [], deleteByTheirs: [] };
+}
+
+function conflictDataOf(
+  e: unknown,
+): { filepaths?: string[]; bothModified?: string[]; deleteByUs?: string[]; deleteByTheirs?: string[] } | null {
+  const data = (e as { data?: Record<string, unknown> } | null)?.data;
+  if (!data || !Array.isArray(data.filepaths)) return null;
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  return {
+    filepaths: strs(data.filepaths),
+    bothModified: strs(data.bothModified),
+    deleteByUs: strs(data.deleteByUs),
+    deleteByTheirs: strs(data.deleteByTheirs),
+  };
+}
+
+/**
+ * 预演一次合并，拿到所有冲突文件的完整路径与分类。
  *
  * mergeDriver 只给 basename，写「冲突副本」却必须知道它原来在哪个目录；
  * dry-run 既不写对象也不动工作区，出错信息里带着完整 filepaths，正好拿来用。
  */
-async function detectConflicts(ours: string, theirs: string): Promise<Set<string>> {
+async function detectConflicts(ours: string, theirs: string): Promise<ConflictReport> {
   try {
     await git.merge({
       fs,
@@ -1475,12 +1540,17 @@ async function detectConflicts(ours: string, theirs: string): Promise<Set<string
       dryRun: true,
       mergeDriver: () => ({ cleanMerge: false, mergedText: '' }),
     });
-    return new Set();
+    return emptyConflicts();
   } catch (e) {
-    const data = (e as { data?: { filepaths?: string[]; bothModified?: string[] } } | null)?.data;
-    if (Array.isArray(data?.filepaths)) return new Set(data.filepaths);
+    const data = conflictDataOf(e);
     // 不是冲突类错误（例如历史不相关但没开 allowUnrelatedHistories）就交给后面的真实合并报错
-    return new Set();
+    if (!data?.filepaths) return emptyConflicts();
+    return {
+      filepaths: new Set(data.filepaths),
+      bothModified: data.bothModified || [],
+      deleteByUs: data.deleteByUs || [],
+      deleteByTheirs: data.deleteByTheirs || [],
+    };
   }
 }
 
@@ -1562,12 +1632,299 @@ async function restoreBinaryFromHead(files: string[], headOid: string | null) {
   }
 }
 
+/* ---------------- 删除 vs 修改：「删除优先，但保留备份」 ---------------- */
+
+/** 一次同步里被自动处理掉的「删除 vs 修改」冲突（界面据此提示用户去回收站找回） */
+export interface SyncNotice {
+  /** remote-deleted：另一台设备删了这篇、本机改过；local-deleted：本机删了、另一台设备改过 */
+  kind: 'remote-deleted' | 'local-deleted';
+  /** 冲突文件（相对仓库根的路径） */
+  path: string;
+  /** 备份位置（相对仓库根）：笔记 / 待办在回收站里，其它文件在本机备份目录 */
+  backup: string;
+  /** 备份进了哪里：note 笔记回收站、task 待办回收站、local 本机备份目录 */
+  backupKind: 'note' | 'task' | 'local';
+  /** 展示用标题 */
+  title: string;
+}
+
+const utf8Decoder = new TextDecoder();
+
+/** 从 .md 文本里取标题：优先 frontmatter 的 title，其次正文第一行，最后用文件名 */
+function titleOfMd(filepath: string, raw: string): string {
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const title = fm?.[1].match(/^title:\s*(.+)$/m)?.[1]?.trim();
+  if (title) return title;
+  const body = (fm ? raw.slice(fm[0].length) : raw)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (body) return body.slice(0, 40);
+  return filepath.split('/').pop()?.replace(/\.md$/, '') || '未命名';
+}
+
+/**
+ * 给要存进回收站的 .md 补 / 改 frontmatter：
+ * 回收站里恢复笔记靠 notebook / deletedAt 字段，恢复待办靠 deletedFrom；
+ * 原文件没有 frontmatter（旧笔记、灵感）时补一份最小的，保证恢复后 id 稳定。
+ */
+function patchTrashFrontmatter(raw: string, extra: Array<[string, string]>, base: { title: string; now: string }): string {
+  const drop = new Set(extra.map(([k]) => k));
+  const extraLines = extra.map(([k, v]) => `${k}: ${v}`);
+  const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/);
+  const need = [
+    `id: ${uuid()}`,
+    `title: ${base.title.replace(/[\r\n]+/g, ' ')}`,
+    `created: ${base.now}`,
+    `updated: ${base.now}`,
+  ];
+  if (!m) return ['---', ...need, ...extraLines, '---', '', raw].join('\n');
+  const kept = m[1]
+    .split(/\r?\n/)
+    .filter((line) => {
+      const key = line.match(/^([A-Za-z_][\w-]*):/)?.[1];
+      return !(key && drop.has(key));
+    });
+  const out = [...kept];
+  for (const line of need) {
+    const key = line.slice(0, line.indexOf(':'));
+    if (!out.some((l) => l.startsWith(`${key}:`))) out.push(line);
+  }
+  return ['---', ...out, ...extraLines, '---', '', raw.slice(m[0].length)].join('\n');
+}
+
+function backupStamp() {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+/** 回收站里挑一个不撞名的路径：同一天同名的第二份加 -2、-3 */
+async function uniqueTrashPath(dayDir: string, base: string): Promise<string> {
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : '';
+  let target = `${dayDir}/${base}`;
+  for (let i = 2; await exists(target); i += 1) target = `${dayDir}/${stem}-${i}${ext}`;
+  return target;
+}
+
+/**
+ * 把冲突文件里「要保留的那一份」留底：
+ * - notes/、ideas/ 下的 .md → 笔记回收站（.trash/<日期>/），补上 notebook / deletedAt，在回收站里可以直接恢复；
+ * - tasks/ 下的 .md → 待办回收站（.trash/tasks/<日期>/），补上 deletedFrom，恢复后回到待办列表；
+ * - 其它文件（图片、主页 JSON、小应用 HTML 等）→ 本机备份目录（.glimnote/local/backup-sync-<时间>/），原样保留字节。
+ */
+async function backupConflictFile(
+  filepath: string,
+  raw: Uint8Array,
+  nowIso: string,
+): Promise<{ path: string; kind: SyncNotice['backupKind']; title: string }> {
+  const base = filepath.split('/').pop() || 'note.md';
+  if (filepath.endsWith('.md') && filepath.startsWith('tasks/')) {
+    const text = utf8Decoder.decode(raw);
+    const title = titleOfMd(filepath, text);
+    const target = await uniqueTrashPath(`${TRASH_TASKS}/${dateKey()}`, base);
+    await writeText(target, patchTrashFrontmatter(text, [['deletedAt', nowIso], ['deletedFrom', filepath]], { title, now: nowIso }));
+    return { path: target.slice(ROOT.length + 1), kind: 'task', title };
+  }
+  if (filepath.endsWith('.md') && (filepath.startsWith('notes/') || filepath.startsWith('ideas/'))) {
+    const text = utf8Decoder.decode(raw);
+    const title = titleOfMd(filepath, text);
+    let notebook = 'inbox';
+    if (filepath.startsWith('notes/')) {
+      await ensureNotebookMap().catch(() => {});
+      notebook =
+        notebookOfNotePath(filepath) ||
+        filepath.replace(/^notes\//, '').split('/').slice(0, -1).join('/') ||
+        'inbox';
+    }
+    const target = await uniqueTrashPath(`${TRASH}/${dateKey()}`, base);
+    await writeText(target, patchTrashFrontmatter(text, [['notebook', notebook], ['deletedAt', nowIso]], { title, now: nowIso }));
+    return { path: target.slice(ROOT.length + 1), kind: 'note', title };
+  }
+  // 其它文件恢复不了「由应用解析」的形式，原样字节放进本机备份目录，需要时手动复制回去
+  const target = `${META_DIR}/local/backup-sync-${backupStamp()}/${filepath}`;
+  await writeBinary(target, raw);
+  return { path: target.slice(ROOT.length + 1), kind: 'local', title: base };
+}
+
+interface DeleteResolution {
+  notices: SyncNotice[];
+  /** 合并完成后要存进回收站、并从工作区删掉的路径（本机删了、对方改了的那批） */
+  trashAfterMerge: string[];
+  /** 工作区 / 暂存区有改动，合并前要先提交一次 */
+  changed: boolean;
+}
+
+/**
+ * 处理「删除 vs 修改」冲突（策略：删除优先，但保留备份）：
+ * - deleteByTheirs（另一台设备删了、本机改了）：先把本机改动存进回收站，再从工作区删掉，
+ *   两边就都成了「已删除」，合并不会再卡住；
+ * - deleteByUs（本机删了、另一台设备改了）：先把对方版本写回工作区，让两边一致、合并顺利通过，
+ *   合并完成后由 finishDeleteConflicts() 把它存进回收站再删除，最终仍是「已删除」。
+ * 两边都改过的（bothModified）不在这里动，仍按原来的冲突副本规则处理。
+ */
+async function resolveDeleteConflicts(report: ConflictReport, remoteOid: string | null): Promise<DeleteResolution> {
+  const notices: SyncNotice[] = [];
+  const trashAfterMerge: string[] = [];
+  let changed = false;
+  const nowIso = new Date().toISOString();
+
+  for (const filepath of report.deleteByTheirs) {
+    if (filepath.startsWith('.git/')) continue;
+    const abs = `${ROOT}/${filepath}`;
+    try {
+      const raw = await readBinary(abs);
+      const backup = await backupConflictFile(filepath, raw, nowIso);
+      notices.push({ kind: 'remote-deleted', path: filepath, backup: backup.path, backupKind: backup.kind, title: backup.title });
+    } catch {
+      // 读不到本机文件（可能已经被删掉了）就不用备份，继续把它从工作区清掉
+    }
+    await removePath(abs).catch(() => {});
+    changed = true;
+  }
+
+  if (remoteOid) {
+    for (const filepath of report.deleteByUs) {
+      if (filepath.startsWith('.git/')) continue;
+      try {
+        const { blob } = await git.readBlob({ fs, dir: ROOT, oid: remoteOid, filepath });
+        await writeBinary(`${ROOT}/${filepath}`, blob);
+        trashAfterMerge.push(filepath);
+        changed = true;
+      } catch {
+        // 对方提交里也读不到这个文件：保持本机的删除即可，合并时按「两边都删了」处理
+      }
+    }
+  }
+
+  if (changed) {
+    log(
+      'sync',
+      'warn',
+      `合并前自动处理「删除 vs 修改」冲突 ${report.deleteByTheirs.length + report.deleteByUs.length} 个文件（删除优先，保留备份）`,
+    );
+  }
+  return { notices, trashAfterMerge, changed };
+}
+
+/** deleteByUs 的收尾：合并完成后把对方版本存进回收站，再从工作区删掉 */
+async function finishDeleteConflicts(filepaths: string[], notices: SyncNotice[]) {
+  if (!filepaths.length) return;
+  const nowIso = new Date().toISOString();
+  for (const filepath of filepaths) {
+    const abs = `${ROOT}/${filepath}`;
+    try {
+      const raw = await readBinary(abs);
+      const backup = await backupConflictFile(filepath, raw, nowIso);
+      notices.push({ kind: 'local-deleted', path: filepath, backup: backup.path, backupKind: backup.kind, title: backup.title });
+    } catch {
+      /* 工作区里已经没有这个文件：无需备份，直接跳过 */
+    }
+    await removePath(abs).catch(() => {});
+  }
+}
+
+/** 合并彻底失败时把冲突文件名拼进提示，方便用户知道是哪篇卡住了 */
+function conflictSummary(e: unknown): string {
+  const data = conflictDataOf(e);
+  if (!data?.filepaths?.length) return '';
+  const names = [...new Set(data.filepaths.map((p) => p.split('/').pop() || p))];
+  return `${names.slice(0, 3).join('、')}${names.length > 3 ? ' 等' : ''}`;
+}
+
+/**
+ * 自动处理之后仍然合并不了时的提示：说清是哪几个文件、接下来能点哪里。
+ * 能走到这里的情况已经很少（例如一边把文件改成了同名文件夹这类 Git 本身都不支持的冲突）。
+ */
+function conflictError(e: unknown): GitError {
+  const hint = conflictSummary(e);
+  return new GitError(
+    'CONFLICT',
+    hint
+      ? `检测到冲突：另一台设备也改了「${hint}」，没法自动合并。可以到「设置 → 同步」里重新下载远端（会先导出备份），或到另一台设备撤销那次改名 / 修改后再点「立即同步」。`
+      : '检测到冲突：另一台设备也修改了同样的内容，没能自动合并。可以到「设置 → 同步」里重新下载远端（会先导出备份），或到另一台设备撤销那次改动后再点「立即同步」。',
+  );
+}
+
+/**
+ * 合入远端（sync 的 diverged 分支与推送被拒后的重试共用）：
+ * 1. 预演一遍拿到冲突分类；
+ * 2. 「删除 vs 修改」按删除优先自动处理并提交，再重新预演，剩下的只有双方都改过的文件；
+ * 3. 正式合并：.md 用本机版本（远端版本另存冲突副本）；主页 JSON、小应用 HTML、图片这类没法文本合并的
+ *    双方修改会让第一遍 merge 失败，这时退回「全部保留本机」再合并一次，并把二进制按本机原始字节还原；
+ * 4. checkout 后写冲突副本、收尾 deleteByUs 的回收站备份，拼成一条 merge 提交。
+ */
+export async function mergeRemote(cfg: GitConfig, remoteOid: string | null): Promise<{ copies: string[]; notices: SyncNotice[] }> {
+  const theirs = `origin/${cfg.branch}`;
+  const notices: SyncNotice[] = [];
+  const copies: string[] = [];
+
+  let report = await detectConflicts(cfg.branch, theirs);
+  let trashAfterMerge: string[] = [];
+  if (report.deleteByTheirs.length || report.deleteByUs.length) {
+    const res = await resolveDeleteConflicts(report, remoteOid);
+    notices.push(...res.notices);
+    trashAfterMerge = res.trashAfterMerge;
+    if (res.changed) {
+      await commitAll('merge: 删除优先，冲突版本存进回收站');
+      report = await detectConflicts(cfg.branch, theirs);
+    }
+  }
+
+  const beforeMergeOid = await git.resolveRef({ fs, dir: ROOT, ref: 'HEAD' }).catch(() => null);
+  const runMerge = (keepOurs: boolean) =>
+    git.merge({
+      fs,
+      dir: ROOT,
+      ours: cfg.branch,
+      theirs,
+      author: { name: '萤光笔记', email: 'glimnote@local' },
+      allowUnrelatedHistories: true,
+      mergeDriver: mergeDriverFactory(keepOurs),
+    });
+
+  let keptOurs = false;
+  try {
+    await runMerge(false);
+  } catch (e) {
+    // 还有没法自动合并的双方修改（主页 JSON、小应用 HTML、图片附件等）：全部保留本机再合并一次，
+    // 远端版本由后面的冲突副本保留；删除类冲突上面已经处理掉，正常不会再出现在这里
+    if (!conflictDataOf(e)) throw e;
+    await runMerge(true);
+    keptOurs = true;
+  }
+  await git.checkout({ fs, dir: ROOT, ref: cfg.branch, force: true });
+
+  await finishDeleteConflicts(trashAfterMerge, notices);
+
+  const wanted = await describeConflicts(report.filepaths, remoteOid);
+  if (wanted.length) {
+    if (keptOurs) {
+      // 「全部保留本机」时二进制文件的 mergedText 经过 UTF-8 转码会损坏，按合并前的本机提交原样还原
+      const binaryPaths = wanted.filter((c) => c.binary).map((c) => c.path);
+      if (binaryPaths.length) await restoreBinaryFromHead(binaryPaths, beforeMergeOid);
+    }
+    copies.push(...(await writeConflictCopies(wanted, remoteOid)));
+  }
+  if (copies.length || trashAfterMerge.length) {
+    const parts: string[] = [];
+    if (copies.length) parts.push(`保留 ${copies.length} 份冲突副本`);
+    if (trashAfterMerge.length) parts.push(`删除冲突备份 ${trashAfterMerge.length} 份`);
+    await commitAll(`merge: ${parts.join('，')}`);
+  }
+  return { copies, notices };
+}
+
 export interface SyncResult {
   pulled: number;
   pushed: boolean;
   commit: string | null;
   /** 本次保存的冲突副本（相对仓库根的路径） */
   conflicts: string[];
+  /** 本次自动处理掉的「删除 vs 修改」冲突：另一边的改动已存进回收站 / 本机备份 */
+  notices?: SyncNotice[];
   /** 改动已经写进本地文件，但还没到自动提交的时间 */
   deferred?: boolean;
 }
@@ -1740,7 +2097,23 @@ export async function connect(cfg: GitConfig, token: string, login: string, opti
     }
 
     // 先预演一次拿到完整冲突路径（mergeDriver 只给文件名，不够拼出冲突副本的位置）
-    const conflictedPaths = await detectConflicts(cfg.branch, `origin/${cfg.branch}`);
+    let conflictReport = await detectConflicts(cfg.branch, `origin/${cfg.branch}`);
+    let connectTrashAfterMerge: string[] = [];
+    if (conflictReport.deleteByTheirs.length || conflictReport.deleteByUs.length) {
+      // 删除 vs 修改 同样按「删除优先，保留备份」先处理掉：都走到二选一弹窗了还合并不了，
+      // 用户不管选哪个都过不去，不如直接按既定策略自动处理并留下备份
+      const res = await resolveDeleteConflicts(conflictReport, remoteOid);
+      connectTrashAfterMerge = res.trashAfterMerge;
+      for (const n of res.notices) {
+        log('sync', 'warn', `连接时自动处理删除冲突：${n.path} · 备份 → ${n.backup}`);
+      }
+      if (res.changed) {
+        await commitAll('chore: 连接前按「删除优先，保留备份」处理冲突');
+        localOid = await git.resolveRef({ fs, dir: ROOT, ref: 'HEAD' }).catch(() => null);
+        conflictReport = await detectConflicts(cfg.branch, `origin/${cfg.branch}`);
+      }
+    }
+    const conflictedPaths = conflictReport.filepaths;
 
     const mergeOnce = (keepOurs: boolean) =>
       git.merge({
@@ -1793,6 +2166,7 @@ export async function connect(cfg: GitConfig, token: string, login: string, opti
         String((e as Error)?.message || e),
       );
     }
+    await finishDeleteConflicts(connectTrashAfterMerge, []);
     if (conflictedPaths.size) {
       const copies = await describeConflicts(conflictedPaths, remoteOid);
       const binaryPaths = copies.filter((c) => c.binary).map((c) => c.path);
@@ -1859,6 +2233,7 @@ export async function sync(
 
   let pulled = 0;
   const conflictPaths: string[] = [];
+  const notices: SyncNotice[] = [];
   try {
     await git.fetch({ fs, http: gitHttp, dir: ROOT, remote: 'origin', ref: cfg.branch, singleBranch: true, onAuth });
     // fetch 成功就算「刚看过远端」：接下来无论推不推，都隔一会儿再检查
@@ -1893,34 +2268,19 @@ export async function sync(
       // 提交前先过一遍风控：异常 / 大量改动停下来等用户确认，绝不直接合并推送
       await guardPendingCommit(localOid, opts.allowLargeChange);
       const preCommit = await commitAll(message);
-      const conflictedPaths = await detectConflicts(cfg.branch, `origin/${cfg.branch}`);
 
       try {
-        await git.merge({
-          fs,
-          dir: ROOT,
-          ours: cfg.branch,
-          theirs: `origin/${cfg.branch}`,
-          author: { name: '萤光笔记', email: 'glimnote@local' },
-          allowUnrelatedHistories: true,
-          mergeDriver: mergeDriverFactory(),
-        });
+        // merge 不会把远端版本写进工作区，checkout 之后拉下来的笔记才可见；
+        // 删除 vs 修改 的冲突在这里按「删除优先，保留备份」自动处理掉
+        const res = await mergeRemote(cfg, remoteOid);
+        conflictPaths.push(...res.copies);
+        notices.push(...res.notices);
         pulled = 1;
         merged = true;
-        // merge 不会把远端版本写进工作区，必须 checkout 一次，否则拉下来的笔记不可见，
-        // 下一次保存还会把它们当成「本地删除」推回仓库。
-        await git.checkout({ fs, dir: ROOT, ref: cfg.branch, force: true });
-        if (conflictedPaths.size) {
-          const copies = await describeConflicts(conflictedPaths, remoteOid);
-          if (copies.length) {
-            conflictPaths.push(...(await writeConflictCopies(copies, remoteOid)));
-            await commitAll(`merge: 保留 ${copies.length} 份冲突副本`);
-          }
-        }
         commit = preCommit;
       } catch (e: any) {
         if (e instanceof GitError) throw e;
-        throw new GitError('CONFLICT', '检测到冲突：另一台设备也修改了同样的内容，请稍后手动处理');
+        throw conflictError(e);
       }
     } else if (remoteOid && !localOid) {
       // 新工作区第一次同步：本机通常只有安装示例。远端已经有笔记时，示例要清掉、
@@ -1974,22 +2334,13 @@ export async function sync(
         const retryRemoteOid = await git
           .resolveRef({ fs, dir: ROOT, ref: `refs/remotes/origin/${cfg.branch}` })
           .catch(() => null);
-        const retryConflicted = await detectConflicts(cfg.branch, `origin/${cfg.branch}`);
-        await git.merge({
-          fs,
-          dir: ROOT,
-          ours: cfg.branch,
-          theirs: `origin/${cfg.branch}`,
-          author: { name: '萤光笔记', email: 'glimnote@local' },
-          mergeDriver: mergeDriverFactory(),
-        });
-        await git.checkout({ fs, dir: ROOT, ref: cfg.branch, force: true });
-        if (retryConflicted.size) {
-          const copies = await describeConflicts(retryConflicted, retryRemoteOid);
-          if (copies.length) {
-            conflictPaths.push(...(await writeConflictCopies(copies, retryRemoteOid)));
-            await commitAll(`merge: 保留 ${copies.length} 份冲突副本`);
-          }
+        try {
+          const retryRes = await mergeRemote(cfg, retryRemoteOid);
+          conflictPaths.push(...retryRes.copies);
+          notices.push(...retryRes.notices);
+        } catch (again: any) {
+          if (again instanceof GitError) throw again;
+          throw conflictError(again);
         }
         const res = await git.push({ fs, http: gitHttp, dir: ROOT, remote: 'origin', ref: cfg.branch, onAuth });
         pushed = !res.error;
@@ -1999,7 +2350,7 @@ export async function sync(
     }
     // checkout / 合并会改写工作区，assets/ 可能有增删：下次打开存储管理时重新对账
     invalidateAssetIndex();
-    return { pulled, pushed, commit: commit || null, conflicts: conflictPaths };
+    return { pulled, pushed, commit: commit || null, conflicts: conflictPaths, notices };
   } catch (e: any) {
     if (e instanceof GitError) throw e;
     const net = networkFailure(e, cfg.provider, 'sync');

@@ -3007,6 +3007,26 @@ const EN: Record<string, string> = {
   '正在提交并上传…': 'Committing and uploading…',
   '仍然提交并上传': 'Commit and upload anyway',
   '暂不上传（推荐）': "Don't upload now (recommended)",
+
+  // 多设备同时使用：合并冲突的自动处理与提示
+  '多台电脑同时使用': 'Using on several computers',
+  '同一篇笔记同一时间只在一台电脑上编辑，换电脑前先点一次「立即同步」。两台电脑都改了同一篇，会自动另存一份「冲突副本」，两边内容都在；一台删除或改名、另一台同时在改时，按删除处理，另一台的改动会存进回收站。':
+    'Edit a note on only one computer at a time, and click “Sync now” once before switching computers. If the same note is changed on two computers, a “conflict copy” is saved automatically so both versions are kept; if one computer deletes or renames a note while the other is still editing it, the deletion wins and the other edit is saved to Trash.',
+  '有一处改动没能自动合并，自动同步已暂停。': 'One change could not be merged automatically, so auto-sync is paused.',
+  '多数情况是两台电脑同时改了同一篇笔记，或一台改名 / 删除时另一台还在改。按下面任意一种方式处理后再点「立即同步」：在另一台设备上撤销那次改动；或直接重新下载远端（会先导出 ZIP 备份，本机还没推送的改动会丢）。':
+    'This usually happens when two computers edit the same note at once, or one renames / deletes a note while the other is still editing it. Do one of the following, then click “Sync now”: undo that change on the other device, or re-download from remote (a ZIP backup is exported first; local changes not yet pushed will be lost).',
+  '再试一次同步': 'Try syncing again',
+  待办回收站: 'Task Trash',
+  '打开待办回收站': 'Open Task Trash',
+  '本机备份目录（{path}）': 'local backup folder ({path})',
+  '另一台设备已删除{title}，本机对它的修改已存入{where}，需要时可以去恢复':
+    'Another device deleted {title}; your edits to it were saved to {where} and can be restored from there',
+  '另一台设备修改过{title}，但这篇已在本机删除；对方的修改已存入{where}':
+    'Another device edited {title}, but it was deleted on this computer; that version was saved to {where}',
+  '另一台设备改过{label}，已保留冲突副本，两边内容都在（同一篇笔记建议只在一台电脑上编辑）':
+    'Another device changed {label}. A conflict copy was kept, so both versions are safe (edit a note on one computer at a time).',
+  '另一台设备也改过同一处内容，自动合并没能完成': 'Another device also changed the same content, and it could not be merged automatically',
+  去处理: 'Fix it',
 };
 
 function format(text: string, vars?: Record<string, string | number>) {

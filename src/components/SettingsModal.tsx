@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   Cloud,
@@ -2993,6 +2994,31 @@ export function SettingsModal() {
                       {t('在 {host} 查看仓库', { host: PROVIDERS[cfg.provider].host })} <ExternalLink size={12} />
                     </a>
                   </div>
+                  {syncState === 'conflict' && (
+                    <div className="sync-warn">
+                      <AlertTriangle size={16} strokeWidth={1.75} />
+                      <div>
+                        <b>{t('有一处改动没能自动合并，自动同步已暂停。')}</b>{' '}
+                        {t('多数情况是两台电脑同时改了同一篇笔记，或一台改名 / 删除时另一台还在改。按下面任意一种方式处理后再点「立即同步」：在另一台设备上撤销那次改动；或直接重新下载远端（会先导出 ZIP 备份，本机还没推送的改动会丢）。')}
+                        <div className="sync-warn-actions">
+                          <button
+                            className="btn btn-secondary"
+                            onClick={() => setResetAsk(true)}
+                            disabled={repoBusy !== ''}
+                          >
+                            <RotateCcw size={14} /> {t('重新下载远端')}
+                          </button>
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => void syncNow(true)}
+                            disabled={repoBusy !== ''}
+                          >
+                            <RefreshCw size={14} /> {t('再试一次同步')}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   {needsReclone && (
                     <div className="sync-warn">
                       <RotateCcw size={16} strokeWidth={1.75} />
@@ -3050,6 +3076,14 @@ export function SettingsModal() {
                     <button className="btn btn-primary" onClick={() => void syncNow(true)}>
                       <RefreshCw size={14} /> {t('立即同步')}
                     </button>
+                  </div>
+                  <div className="set-row set-row-stack">
+                    <div>
+                      <div className="set-label">{t('多台电脑同时使用')}</div>
+                      <div className="set-desc">
+                        {t('同一篇笔记同一时间只在一台电脑上编辑，换电脑前先点一次「立即同步」。两台电脑都改了同一篇，会自动另存一份「冲突副本」，两边内容都在；一台删除或改名、另一台同时在改时，按删除处理，另一台的改动会存进回收站。')}
+                      </div>
+                    </div>
                   </div>
                   <div className="set-row set-row-stack">
                     <div>

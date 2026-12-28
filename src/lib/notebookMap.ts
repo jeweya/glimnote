@@ -340,9 +340,15 @@ export async function saveNotebookMap(): Promise<void> {
  *
  * 旧版本、MCP、手动拷进仓库的笔记都可能是这种情况；可读目录名补登记成 legacy
  * 之后侧栏看到的就是目录名。反过来，legacy 目录如果已经从磁盘消失，说明它在
- * 别处被改名或删除，记录也一并丢掉，避免留下空壳笔记本。ID 目录即使暂时不
- * 存在也保留：空的 ID 笔记本不会跟着 Git 同步，另一台设备上还没建目录时也应该
- * 照常显示。
+ * 别处被改名或删除，这条记录要留删除墓碑，避免留下空壳笔记本。墓碑而不是直接
+ * 抹掉：空目录不走 Git，别的设备上残留的空目录下次对账又会把它登记回来并推上
+ * 来，不落墓碑的话两边就会一直「一边丢掉、一边补登记」来回拉锯（提交前风控还
+ * 会把「凭空少了记录」拦下来）。有了墓碑，对方对账时 tombPhysical 会挡住旧目录
+ * 的重新登记，两台设备自己收敛。ID 目录即使暂时不存在也保留：空的 ID 笔记本
+ * 不会跟着 Git 同步，另一台设备上还没建目录时也应该照常显示。
+ *
+ * diskDirs 把「磁盘上一个目录都没扫到、映射表里却还有活着的旧式记录」当成读盘
+ * 不可靠：此时不做清理，免得一次读盘异常把所有旧笔记本都打成删除。
  *
  * 只有 nb-xxxxxxxx 目录却没有对应记录时（映射表还没同步下来、被旧版本覆盖了），
  * 只给它一条内存里的临时记录（provisional），绝不写进映射表——猜测一旦落盘并
@@ -354,15 +360,16 @@ export async function saveNotebookMap(): Promise<void> {
  */
 function reconcile(
   list: NotebookEntry[],
-  diskDirs: string[],
+  diskDirs: string[] | null,
   recovered: NotebookEntry[] = [],
 ): { entries: NotebookEntry[]; changed: boolean; provisional: Set<string> } {
   const before = signature(list);
   const work = list.map(cloneEntry);
+  const dirs = diskDirs || [];
 
   if (recovered.length) {
     const want = new Set(
-      diskDirs.map((d) => d.split('/').pop() || '').filter((raw) => ID_RE.test(raw)),
+      dirs.map((d) => d.split('/').pop() || '').filter((raw) => ID_RE.test(raw)),
     );
     let grew = true;
     while (grew) {
@@ -392,12 +399,31 @@ function reconcile(
   }
 
   let out = normalizeEntries(work);
-  const diskSet = new Set(diskDirs);
-  const surviving = out.filter((e) => {
-    if (e.deletedAt || !e.legacy) return true;
-    return diskSet.has(physicalPathOf(e, out));
-  });
-  if (surviving.length !== out.length) out = normalizeEntries(surviving);
+  // 「一个目录都没扫到、表里却有活着的旧式记录」多半是读盘不可靠，不据此清理
+  const hasLiveLegacy = out.some((e) => e.legacy && !e.deletedAt);
+  if (diskDirs && (diskDirs.length > 0 || !hasLiveLegacy)) {
+    const diskSet = new Set(diskDirs);
+    const at = nowIso();
+    let pruned = false;
+    const kept: NotebookEntry[] = [];
+    for (const e of out) {
+      if (e.deletedAt || !e.legacy || diskSet.has(physicalPathOf(e, out))) {
+        kept.push(e);
+        continue;
+      }
+      // 旧版落盘的「未命名-xxxx」猜测记录不是真实笔记本，目录没了直接丢掉；
+      // 真正旧式（可读目录名）的记录留删除墓碑，而不是抹掉（原因见函数说明）
+      if (ID_RE.test(e.seg)) {
+        pruned = true;
+        continue;
+      }
+      e.deletedAt = at;
+      e.updatedAt = at;
+      kept.push(e);
+      pruned = true;
+    }
+    if (pruned) out = normalizeEntries(kept);
+  }
 
   const provisional = new Set<string>();
   const liveNow = () => liveEntries(out);
@@ -405,7 +431,7 @@ function reconcile(
   // 已经留下删除墓碑的物理路径不再重新登记：删掉笔记本后别的设备上残留的空目录
   // 不该让它以「未命名」的身份复活
   const tombPhysical = new Set(out.filter((e) => e.deletedAt).map((e) => physicalPathOf(e, out)));
-  const sorted = [...diskDirs].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  const sorted = [...dirs].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
   for (const dir of sorted) {
     if (hasPhysical(dir) || tombPhysical.has(dir)) continue;
     const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
@@ -459,7 +485,7 @@ export async function ensureNotebookMap(force = false): Promise<void> {
       if (!entries) entries = (await readMap()).entries;
       return;
     }
-    const diskDirs = await scanPhysicalDirs(NOTES).catch(() => [] as string[]);
+    const diskDirs = await scanPhysicalDirs(NOTES).catch(() => null);
     const local = await readMap();
 
     // 映射表比磁盘「晚到」：有 nb- 目录，但本地映射表里没有对应 ID 记录（新电脑还没
@@ -469,7 +495,7 @@ export async function ensureNotebookMap(force = false): Promise<void> {
         .filter((e) => !e.legacy)
         .map((e) => physicalPathOf(e, local.entries)),
     );
-    const orphans = diskDirs.filter((dir) => {
+    const orphans = (diskDirs || []).filter((dir) => {
       const raw = dir.split('/').pop() || dir;
       return ID_RE.test(raw) && !covered.has(dir);
     });
@@ -828,4 +854,44 @@ export function mergeNotebookJson(ours: string, theirs: string): string | null {
     null,
     2,
   );
+}
+
+/**
+ * 升级自旧版本时的一次性自愈：旧版本 0.1.27 及更早的 reconcile 发现 legacy（可读
+ * 目录名）记录的物理目录已经不在时，会把它从映射表里直接抹掉、不留墓碑。本机工作区
+ * 可能刚好停在这个状态（相对 Git 里的上一份映射表「凭空少了记录」），提交前风控会
+ * 一直把它当成异常改动拦下来，而新版本的对账也已经找不到这条记录可补墓碑。
+ *
+ * 这里对照上一份映射表（HEAD 里的内容）把这类已经消失的旧式记录补成删除墓碑：
+ * 仅当它是 legacy、不是「未命名」猜测记录、且物理目录确实不存在时才补；真实 ID
+ * 记录消失、目录还在、或者同路径已经有墓碑都不补。补完返回补上的条数。
+ */
+export async function tombstoneLostLegacyRecords(previousText: string | null | undefined): Promise<number> {
+  if (!previousText) return 0;
+  await ensureNotebookMap();
+  const prev = parseMapText(previousText);
+  const cur = entries || [];
+  if (!prev || !prev.length || !cur.length) return 0;
+  const have = new Set(cur.map((e) => e.id));
+  const now = nowIso();
+  let added = 0;
+  for (const p of prev) {
+    if (have.has(p.id) || p.deletedAt) continue;
+    if (!p.legacy || ID_RE.test(p.seg)) continue;
+    // 父记录也不在表里时算不准物理路径，保守跳过，交给风控
+    if (p.parentId && !cur.some((e) => e.id === p.parentId)) continue;
+    const probe = [...cur, p];
+    const dir = physicalPathOf(p, probe);
+    if (!dir) continue;
+    if (await exists(`${NOTES}/${dir}`)) continue;
+    if (cur.some((e) => e.deletedAt && physicalPathOf(e, probe) === dir)) continue;
+    cur.push({ ...cloneEntry(p), updatedAt: now, deletedAt: now });
+    have.add(p.id);
+    added += 1;
+  }
+  if (added) {
+    entries = cur;
+    await saveNotebookMap();
+  }
+  return added;
 }

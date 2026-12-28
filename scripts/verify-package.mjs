@@ -173,8 +173,10 @@ try {
   );
 }
 
-// latest.yml：有就严格比对，避免清单和安装包对不上导致客户端 404 / 校验失败
-const manifestCandidates = [path.join(releaseDir, `v${version}`, 'latest.yml'), path.join(releaseDir, 'latest.yml')];
+// latest.yml：有就严格比对，避免清单和安装包对不上导致客户端 404 / 校验失败。
+// 同版本号重打包时，release/v<version>/ 里还留着上一次发布的旧 latest.yml（大小、sha512
+// 都是旧包的），所以先看 release/ 根目录里刚生成的清单，没有再退回版本目录。
+const manifestCandidates = [path.join(releaseDir, 'latest.yml'), path.join(releaseDir, `v${version}`, 'latest.yml')];
 let manifestPath = '';
 for (const candidate of manifestCandidates) {
   try {
@@ -188,6 +190,13 @@ for (const candidate of manifestCandidates) {
 
 if (!manifestPath) {
   warn('还没有 latest.yml（发版前用 npm run release:manifest 生成），本次先跳过清单校验。');
+} else if (installerStat && path.resolve(path.dirname(manifestPath)) !== path.resolve(releaseDir)) {
+  // 新安装包还在 release/ 根目录等归档，版本目录里的 latest.yml 是上一次发布留下的旧清单，
+  // 不能拿来比对这次的安装包（package:win 阶段的校验就属于这种情况）。
+  warn(
+    `${path.relative(root, manifestPath)} 是上一次发布的清单，新安装包还没归档到版本目录，` +
+      '本次先跳过清单校验（npm run release:manifest 生成新清单后再比对）。',
+  );
 } else {
   const text = await fsp.readFile(manifestPath, 'utf8');
   const readField = (re) => {
@@ -225,13 +234,19 @@ if (!manifestPath) {
     fail(`latest.yml 指向的 ${fileName} 不在 release/ 或 release/v${version}/ 下。`);
   }
   if (Number.isFinite(manifestSize) && manifestSize > 0 && manifestInstallerStat.size !== manifestSize) {
-    fail(`latest.yml 记录的大小是 ${manifestSize}，实际安装包是 ${manifestInstallerStat.size}。`);
+    fail(
+      `latest.yml（${relativeManifest}）记录的大小是 ${manifestSize}，` +
+        `实际安装包（${path.relative(root, manifestInstaller)}）是 ${manifestInstallerStat.size}。` +
+        '同版本号重打包时请先跑 npm run release:manifest 刷新 release/latest.yml。',
+    );
   }
   if (manifestSha) {
     const hash = createHash('sha512');
     for await (const chunk of fs.createReadStream(manifestInstaller)) hash.update(chunk);
     const actual = hash.digest('base64');
-    if (actual !== manifestSha) fail('latest.yml 里的 sha512 和实际安装包不一致。');
+    if (actual !== manifestSha) {
+      fail(`latest.yml（${relativeManifest}）里的 sha512 和实际安装包不一致。`);
+    }
   }
   ok(`latest.yml 与安装包一致（版本 ${version}，大小 ${manifestInstallerStat.size} 字节）`);
 }

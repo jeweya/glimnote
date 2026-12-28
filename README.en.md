@@ -139,9 +139,9 @@ npm run release:verify # check that app.asar ships electron-updater and matches 
 
 ### Releasing: bump the version and write release notes
 
-1. Bump the version: edit `version` in `package.json` only (or run `npm version 0.1.27 --no-git-tag-version`, which also updates `package-lock.json`). It is the single source of truth — the installer filename, app version and the version in `latest.yml` all come from it, so `build/installer.nsi` stays untouched.
-2. Write release notes: add a `## 0.1.27` section at the top of `CHANGELOG.md`, grouped under headings such as `### 新增` / `### 优化` / `### 修复` / `### 打包`. `npm run release:folder` extracts that section into `release/v0.1.27/更新说明.md` automatically.
-3. Package and publish: run `npm run release:win` (package → generate `latest.yml` → verify → archive to `release/v0.1.27/`), then upload the installer, `latest.yml` and `更新说明.md` from that folder to a GitCode Release (tag `v0.1.27`) and publish it. Then overwrite the fixed tag `latest` with the same installer and `latest.yml` (remove the old files and add the new ones) — the client reads this directory first when checking for updates.
+1. Bump the version: edit `version` in `package.json` only (or run `npm version 0.1.28 --no-git-tag-version`, which also updates `package-lock.json`). It is the single source of truth — the installer filename, app version and the version in `latest.yml` all come from it, so `build/installer.nsi` stays untouched.
+2. Write release notes: add a `## 0.1.28` section at the top of `CHANGELOG.md`, grouped under headings such as `### 新增` / `### 优化` / `### 修复` / `### 打包`. `npm run release:folder` extracts that section into `release/v0.1.28/更新说明.md` automatically.
+3. Package and publish: run `npm run release:win` (package → generate `latest.yml` → verify → archive to `release/v0.1.28/`), then upload the installer, `latest.yml` and `更新说明.md` from that folder to a GitCode Release (tag `v0.1.28`) and publish it. Then overwrite the fixed tag `latest` with the same installer and `latest.yml` (remove the old files and add the new ones) — the client reads this directory first when checking for updates.
 
 See [docs/mydoc/06-桌面端打包与发布.md](docs/mydoc/06-桌面端打包与发布.md) for the full packaging and update-feed details.
 
